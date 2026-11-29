@@ -4,6 +4,7 @@ import { useEffect, useRef, useState } from 'react';
 import { check, type Update } from '@tauri-apps/plugin-updater';
 import { message } from '@tauri-apps/plugin-dialog';
 import { relaunch } from '@tauri-apps/plugin-process';
+import { invoke } from '@tauri-apps/api/core';
 import { getVersion } from '@tauri-apps/api/app';
 import {
   ANNOUNCE_EVERY_MS,
@@ -176,7 +177,9 @@ export default function Updater() {
 
       let total = 0;
       let received = 0;
-      await update.downloadAndInstall((event) => {
+      // Download first, then let Rust stop the backend and start the "reopen the app" helper, then install.
+      // On Windows the install step ends this app at once, so nothing after `update.install()` runs there.
+      await update.download((event) => {
         switch (event.event) {
           case 'Started':
             total = (event.data as { contentLength?: number }).contentLength ?? 0;
@@ -196,13 +199,19 @@ export default function Updater() {
       });
 
       if (!auto) {
-        await message('Update installed successfully! The app will now restart.', {
-          title: 'Update Complete',
+        await message('The update is downloaded. The app will now close, install it and open again by itself.', {
+          title: 'Update Ready',
           kind: 'info',
-          okLabel: 'Restart Now',
+          okLabel: 'Install Now',
         });
       }
-      await new Promise((resolve) => setTimeout(resolve, 500)); // let everything shut down cleanly
+      try {
+        await invoke('prepare_update_install', { version: update.version });
+      } catch (e) {
+        console.warn('prepare_update_install failed (installing anyway):', e);
+      }
+      await update.install();
+      await new Promise((resolve) => setTimeout(resolve, 500)); // non-Windows: let everything shut down cleanly
       await relaunch();
     } catch (error) {
       console.error('Update installation failed:', error);

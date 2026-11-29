@@ -32,6 +32,7 @@ mod offline_bills;
 mod offline_actions;
 mod direct;
 mod port_guard;
+mod update_relaunch;
 
 /// A fresh random key each start: proves to the local Python backend that a session request comes from the front door.
 /// 32 random bytes from SQLite's randomness (seeded from the operating system's secure random source).
@@ -151,6 +152,17 @@ async fn install_update(app_handle: tauri::AppHandle) -> Result<String, String> 
             Err(format!("Failed to get updater: {}", e))
         }
     }
+}
+
+/// The screen calls this after the update is downloaded and right before it is installed: stops the Python backend
+/// and starts the helper that reopens the app once the installer is done (update_relaunch.rs).
+#[tauri::command]
+async fn prepare_update_install(version: String) -> Result<(), String> {
+    let python_running = !direct::is_direct();
+    let url = backend_url("/api/shutdown");
+    tauri::async_runtime::spawn_blocking(move || update_relaunch::prepare(&version, &url, python_running))
+        .await
+        .map_err(|e| e.to_string())
 }
 
 // ============================================================================
@@ -552,6 +564,7 @@ fn main() {
         .invoke_handler(tauri::generate_handler![
             check_for_updates,
             install_update,
+            prepare_update_install,
             print_html_native,      // ✅ NEW
             list_printers_native,   // ✅ NEW
             set_log_context,

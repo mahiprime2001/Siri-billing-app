@@ -22,6 +22,7 @@ import { authManager } from '@/lib/auth'  // ✅ Added
 import { apiClient } from '@/lib/api-client'
 import { check } from '@tauri-apps/plugin-updater';
 import { ask, message } from '@tauri-apps/plugin-dialog';
+import { invoke } from '@tauri-apps/api/core';
 import { relaunch } from '@tauri-apps/plugin-process';
 import {
   Popover,
@@ -308,14 +309,15 @@ export default function BillingPage() {
           title: 'Downloading Update',
           description: 'Please wait while the update is being downloaded and installed...',
         })
-        await update.downloadAndInstall((event) => {
-          // Handle download events
-        })
-        await message('Update installed successfully! The app will now restart.', {
-          title: 'Update Complete',
-          kind: 'info',
-          okLabel: 'Restart Now',
-        })
+        // Download, let Rust stop the backend and start the "reopen the app" helper, then install
+        // (on Windows the install step ends the app; it opens again by itself).
+        await update.download()
+        try {
+          await invoke('prepare_update_install', { version: update.version })
+        } catch (e) {
+          console.warn('prepare_update_install failed (installing anyway):', e)
+        }
+        await update.install()
         await relaunch()
       }
     } catch (error) {
