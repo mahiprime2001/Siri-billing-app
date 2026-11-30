@@ -122,6 +122,50 @@ pub fn decode_b64url(s: &str) -> Option<Vec<u8>> {
     base64url(s)
 }
 
+/// The product list this person last got online, with the offline sales and offline damaged returns since then taken
+/// off the shelf stock. Used offline, and online when the server answered with an error.
+fn remembered_products(db: &'static OfflineDb, who: &str, answer_key: &str) -> Option<Response> {
+    let (status, ctype, body, saved_at) = db.get_answer(answer_key)?;
+    let sold = crate::offline_bills::store_of(db, who)
+        .map(|s| {
+            let mut taken = crate::offline_bills::sold_since(db, &s, &saved_at);
+            for (pid, n) in crate::offline_actions::damaged_since(db, &s, &saved_at) {
+                *taken.entry(pid).or_insert(0.0) += n;
+            }
+            taken
+        })
+        .unwrap_or_default();
+    REPLAYED.fetch_add(1, Ordering::Relaxed);
+    let mut r = Response::new(Body::from(crate::offline_bills::adjust_products(&body, &sold)));
+    *r.status_mut() = StatusCode::from_u16(status).unwrap_or(StatusCode::OK);
+    if let Ok(v) = HeaderValue::from_str(&ctype) {
+        r.headers_mut().insert("content-type", v);
+    }
+    if let Ok(v) = HeaderValue::from_str(&saved_at) {
+        r.headers_mut().insert("x-offline-answer-from", v);
+    }
+    Some(r)
+}
+
+/// A remembered read (settings, stores, customers...) for this person; customers added offline stay in the list.
+fn remembered_read(db: Option<&'static OfflineDb>, path: &str, answer_key: &str) -> Option<Response> {
+    let (status, ctype, body, saved_at) = db.and_then(|d| d.get_answer(answer_key))?;
+    REPLAYED.fetch_add(1, Ordering::Relaxed);
+    let body = match db {
+        Some(d) if path == "/api/customers" => crate::offline_actions::merge_customers(d, &body),
+        _ => body,
+    };
+    let mut r = Response::new(Body::from(body));
+    *r.status_mut() = StatusCode::from_u16(status).unwrap_or(StatusCode::OK);
+    if let Ok(v) = HeaderValue::from_str(&ctype) {
+        r.headers_mut().insert("content-type", v);
+    }
+    if let Ok(v) = HeaderValue::from_str(&saved_at) {
+        r.headers_mut().insert("x-offline-answer-from", v);
+    }
+    Some(r)
+}
+
 fn replayable(method: &Method, path: &str) -> bool {
     method == Method::GET && REPLAYABLE.contains(&path)
 }
@@ -411,31 +455,19 @@ pub async fn handle_with(req: Request, up: impl Into<Upstream>, db: Option<&'sta
             let who = person(req.headers());
             let answer_key = format!("{who}|GET {path_and_query}");
             if !online {
-                if let Some((status, ctype, body, saved_at)) = db.get_answer(&answer_key) {
-                    // offline sales and offline damaged returns both come off the shelf stock shown
-                    let sold = crate::offline_bills::store_of(db, &who)
-                        .map(|s| {
-                            let mut taken = crate::offline_bills::sold_since(db, &s, &saved_at);
-                            for (pid, n) in crate::offline_actions::damaged_since(db, &s, &saved_at) {
-                                *taken.entry(pid).or_insert(0.0) += n;
-                            }
-                            taken
-                        })
-                        .unwrap_or_default();
-                    REPLAYED.fetch_add(1, Ordering::Relaxed);
-                    let mut r = Response::new(Body::from(crate::offline_bills::adjust_products(&body, &sold)));
-                    *r.status_mut() = StatusCode::from_u16(status).unwrap_or(StatusCode::OK);
-                    if let Ok(v) = HeaderValue::from_str(&ctype) {
-                        r.headers_mut().insert("content-type", v);
-                    }
-                    if let Ok(v) = HeaderValue::from_str(&saved_at) {
-                        r.headers_mut().insert("x-offline-answer-from", v);
-                    }
+                if let Some(r) = remembered_products(db, &who, &answer_key) {
                     return r;
                 }
                 return forward(req, up).await;
             }
             let answer = forward(req, up).await;
+            // the internet is up but the server had a problem (database trouble, no answer in time): the remembered
+            // list is better than an empty billing screen
+            if answer.status().is_server_error() {
+                if let Some(r) = remembered_products(db, &who, &answer_key) {
+                    return r;
+                }
+            }
             let ctype = answer.headers().get("content-type").and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
             if answer.status() == StatusCode::OK && ctype.starts_with("application/json") && who != "-" {
                 let (parts, body) = answer.into_parts();
@@ -454,26 +486,18 @@ pub async fn handle_with(req: Request, up: impl Into<Upstream>, db: Option<&'sta
         let who = person(req.headers());
         let answer_key = format!("{who}|GET {path_and_query}");
         if !online {
-            if let Some((status, ctype, body, saved_at)) = db.and_then(|d| d.get_answer(&answer_key)) {
-                REPLAYED.fetch_add(1, Ordering::Relaxed);
-                let body = match db {
-                    Some(d) if path == "/api/customers" => crate::offline_actions::merge_customers(d, &body),
-                    _ => body,
-                };
-                let mut r = Response::new(Body::from(body));
-                *r.status_mut() = StatusCode::from_u16(status).unwrap_or(StatusCode::OK);
-                if let Ok(v) = HeaderValue::from_str(&ctype) {
-                    r.headers_mut().insert("content-type", v);
-                }
-                if let Ok(v) = HeaderValue::from_str(&saved_at) {
-                    r.headers_mut().insert("x-offline-answer-from", v);
-                }
+            if let Some(r) = remembered_read(db, &path, &answer_key) {
                 return r;
             }
             return forward(req, up).await;
         }
         // online: pass through, and remember a good JSON answer for later
         let answer = forward(req, up).await;
+        if answer.status().is_server_error() {
+            if let Some(r) = remembered_read(db, &path, &answer_key) {
+                return r;                                   // the server had a problem: the remembered answer
+            }
+        }
         let ctype = answer.headers().get("content-type").and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
         if answer.status() == StatusCode::OK && ctype.starts_with("application/json") && who != "-" {
             if let Some(db) = db {
@@ -521,6 +545,34 @@ mod tests {
     }
 
     /// A stand-in for the Python backend: counts calls, echoes the path, and serves the front-door session.
+    /// Makes the fake backend answer every ordinary read with 503 (database trouble behind a live server).
+    static SERVER_TROUBLE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn online_but_the_server_has_trouble_remembered_reads_and_products_are_shown() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let port = fake_python(calls.clone()).await;
+        let db = leak(OfflineDb::open_in_memory().unwrap());
+        let here = std::path::Path::new(".");
+        // remembered while all is well (a person nobody else in these tests uses)
+        for path in ["/api/settings", "/api/products"] {
+            let r = handle_with(get(path, "trouble-u"), port, Some(db), true, "k1", here).await;
+            assert_eq!(r.status(), StatusCode::OK);
+        }
+        SERVER_TROUBLE.store(true, Ordering::Relaxed);
+        for path in ["/api/settings", "/api/products"] {
+            let r = handle_with(get(path, "trouble-u"), port, Some(db), true, "k1", here).await;
+            let from_copy = r.headers().get("x-offline-answer-from").is_some();
+            let status = r.status();
+            let b = body(r).await;
+            assert_eq!((status, from_copy, b["path"].clone()), (StatusCode::OK, true, json!(path)), "{path}: {b}");
+        }
+        // nothing remembered for this person: the server's error is passed on
+        let r = handle_with(get("/api/settings", "trouble-nobody"), port, Some(db), true, "k1", here).await;
+        SERVER_TROUBLE.store(false, Ordering::Relaxed);
+        assert_eq!(r.status(), StatusCode::SERVICE_UNAVAILABLE);
+    }
+
     async fn fake_python(calls: Arc<AtomicUsize>) -> u16 {
         let app = Router::new().fallback(move |req: Request| {
             let calls = calls.clone();
@@ -535,6 +587,8 @@ mod tests {
                     json!({"auth_ok": true, "access_token": "from-python", "via": "front-door"})
                 } else if path == "/api/auth/login" {
                     return json_response(StatusCode::UNAUTHORIZED, json!({"message": "Invalid email or password"}));
+                } else if SERVER_TROUBLE.load(Ordering::Relaxed) {
+                    return json_response(StatusCode::SERVICE_UNAVAILABLE, json!({"error": "database_unavailable"}));
                 } else {
                     json!({"path": path, "n": calls.load(Ordering::Relaxed)})
                 };
