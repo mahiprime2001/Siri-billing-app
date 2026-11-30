@@ -63,11 +63,15 @@ pub fn start(api_base: &str, own_switches: PathBuf) {
     let _ = OWN_SWITCHES.set(own_switches);
     DIRECT.store(true, Ordering::Relaxed);
     store_log::event("info", "direct", "direct mode: Rust talks to siri-api itself (no Python backend)");
-    // keep the switches fresh (an admin turning rust_direct off takes effect at the next start)
+    // every 5 minutes: keep each signed-in person's siri-api login alive and the switches fresh (an admin turning
+    // rust_direct off takes effect at the next start)
     tauri::async_runtime::spawn(async {
         loop {
             tokio::time::sleep(Duration::from_secs(300)).await;
             if crate::offline_answers::is_online() {
+                if let Some(db) = crate::shadow::database() {
+                    keep_logins_fresh(db).await;
+                }
                 if let Some(t) = any_siri_token() {
                     refresh_switches(&t).await;
                 }
@@ -214,6 +218,41 @@ fn set_siri_token(db: &OfflineDb, user_id: &str, token: Option<&str>) {
     let _ = db.with_conn(|c| c.execute("UPDATE sessions SET siri_token = ?2 WHERE user_id = ?1", params![user_id, token]));
 }
 
+/// siri-api says the login itself is no good (expired / invalid / missing), not that a route refused this person.
+/// app.py's JWT handlers answer {"error": "token_expired" | "invalid_token" | "authorization_required"}.
+fn login_is_dead(body: &[u8]) -> bool {
+    serde_json::from_slice::<Value>(body).ok()
+        .and_then(|v| v.get("error").and_then(Value::as_str).map(str::to_string))
+        .map(|e| matches!(e.as_str(), "token_expired" | "invalid_token" | "authorization_required"))
+        .unwrap_or(false)
+}
+
+/// A siri-api login lasts 2 hours and is only renewed (X-Access-Token) by a call made in its last 30 minutes. A
+/// quiet shop makes no such call, so the login ran out (Kurnool, 2026-11-30 14:32). Every 5 minutes each live
+/// session's token is used once; a renewed token is kept, a dead one is dropped (the screen then asks to log in).
+async fn keep_logins_fresh(db: &'static OfflineDb) {
+    let cutoff = (Utc::now() - chrono::Duration::seconds(SESSION_IDLE_SECONDS)).format("%Y-%m-%d %H:%M:%S").to_string();
+    let tokens: Vec<String> = db.with_conn(|c| {
+        let mut st = c.prepare("SELECT DISTINCT siri_token FROM sessions WHERE siri_token IS NOT NULL AND siri_token <> '' AND last_seen >= ?1")?;
+        let rows = st.query_map(params![cutoff], |r| r.get::<_, String>(0))?.collect::<rusqlite::Result<Vec<_>>>();
+        rows
+    }).unwrap_or_default();
+    for old in tokens {
+        match call(&Method::GET, "/api/store/config", Some(&old), None, READ_TIMEOUT).await {
+            Outcome::Answer(status, headers, _) if (200..300).contains(&status) => {
+                if let Some(fresh) = headers.get("x-access-token").and_then(|v| v.to_str().ok()) {
+                    let _ = db.with_conn(|c| c.execute("UPDATE sessions SET siri_token = ?2 WHERE siri_token = ?1", params![old, fresh]));
+                }
+            }
+            Outcome::Answer(401, _, b) if login_is_dead(&b) => {
+                let _ = db.with_conn(|c| c.execute("UPDATE sessions SET siri_token = NULL WHERE siri_token = ?1", params![old]));
+                store_log::event("warn", "direct", "a siri-api login ran out: that person is asked to log in again");
+            }
+            _ => {}
+        }
+    }
+}
+
 /// The newest siri-api token any signed-in person holds (for the background copy). None when nobody is signed in.
 pub fn any_siri_token() -> Option<String> {
     crate::shadow::database()?.with_conn(|c| c.query_row(
@@ -338,17 +377,28 @@ pub async fn refresh_switches(token: &str) {
     }
 }
 
+/// What can be done for this person with siri-api right now.
+enum SiriLogin {
+    /// their siri-api token
+    Have(String),
+    /// not this minute (an offline login is being renewed, or siri-api did not answer): work as offline
+    NotNow,
+    /// gone for good (ran out, and no remembered password to renew it): the screen must log in again
+    Lost,
+}
+
 /// The person's siri-api token; after an offline login, logs in to siri-api with the remembered password (at most
-/// every 30 s). None: work as offline for now.
-async fn siri_token(db: &'static OfflineDb, s: &Session) -> Option<String> {
+/// every 30 s). Before 2026-11-30 a lost token meant "offline for ever": the shop silently worked from the copy and
+/// no restart helped (the session is kept on disk). Now it is `Lost` and the screen is asked to log in.
+async fn siri_token(db: &'static OfflineDb, s: &Session) -> SiriLogin {
     if let Some(t) = s.siri_token.clone().filter(|t| !t.is_empty()) {
-        return Some(t);
+        return SiriLogin::Have(t);
     }
     let password = {
-        let mut map = passwords().lock().ok()?;
-        let entry = map.get_mut(&s.email)?;
+        let Ok(mut map) = passwords().lock() else { return SiriLogin::NotNow };
+        let Some(entry) = map.get_mut(&s.email) else { return SiriLogin::Lost };
         if entry.1.map(|t| t.elapsed() < RELOGIN_EVERY).unwrap_or(false) {
-            return None;
+            return SiriLogin::NotNow;
         }
         entry.1 = Some(Instant::now());
         entry.0.clone()
@@ -362,17 +412,25 @@ async fn siri_token(db: &'static OfflineDb, s: &Session) -> Option<String> {
                 m.remove(&s.email);
             }
             store_log::event("info", "direct", &format!("siri-api login restored after an offline login ({})", s.user_id));
-            Some(token)
+            SiriLogin::Have(token)
         }
         ("refused", _) => {
             if let Ok(mut m) = passwords().lock() {
                 m.remove(&s.email);
             }
             store_log::event("warn", "direct", &format!("password no longer accepted by siri-api for {}", s.user_id));
-            None
+            SiriLogin::Lost
         }
-        _ => None,
+        _ => SiriLogin::NotNow,
     }
+}
+
+/// The siri-api login is gone: end this PC's session too, so the screen shows the login page.
+fn end_session(db: &OfflineDb, s: &Session) -> Response {
+    let _ = db.with_conn(|c| c.execute("DELETE FROM sessions WHERE sid = ?1", params![s.sid]));
+    store_log::event("warn", "direct", &format!("siri-api login ended for {}: asked to log in again", s.user_id));
+    json_response(401, json!({"msg": "Token has expired", "code": "session_ended",
+                              "message": "Your session has ended. Please log in again."}))
 }
 
 // ------------------------------------------------------------------------------------------------ the entry point
@@ -404,6 +462,8 @@ pub async fn handle_in(req: Request, db: &'static OfflineDb, online: bool) -> Re
         ("POST", "/api/auth/login") => return login(db, req, online).await,
         ("POST", "/api/auth/forgot-password-proxy") => return forgot_password(req).await,
         ("POST", "/api/shutdown") => return json_response(200, json!({"message": "nothing to stop"})),
+        // the "bills waiting to be sent" note asks without a login (counts only); it got 401 in direct mode
+        ("GET", "/api/offline/status") => return json_response(200, crate::offline_bills::status(db, online)),
         _ => {}
     }
 
@@ -443,7 +503,15 @@ pub async fn handle_in(req: Request, db: &'static OfflineDb, online: bool) -> Re
         _ => {}
     }
 
-    let token_now = if online { siri_token(db, &s).await } else { None };
+    let token_now = if online {
+        match siri_token(db, &s).await {
+            SiriLogin::Have(t) => Some(t),
+            SiriLogin::NotNow => None,
+            SiriLogin::Lost => return end_session(db, &s),
+        }
+    } else {
+        None
+    };
     let online_now = online && token_now.is_some();
     let mut req = req;
     req.extensions_mut().insert(Ctx { session: Session { siri_token: token_now, ..s }, online: online_now });
@@ -681,14 +749,20 @@ pub async fn forward(req: Request) -> Response {
     let url = format!("{target}{query}");
     let mut outcome = call(&method, &url, Some(&token), send_body.as_ref(), timeout).await;
 
-    // a refused token: log in again with a remembered password once (nothing was done), else the screen logs in again
-    if let Outcome::Answer(401, _, _) = outcome {
+    // the login itself refused (expired/invalid): log in again with a remembered password once (nothing was done),
+    // else end the session so the screen logs in again. A 401 about the route only (not the login) is passed on.
+    let dead = matches!(&outcome, Outcome::Answer(401, _, b) if login_is_dead(b));
+    if dead {
         set_siri_token(db, &s.user_id, None);
         match siri_token(db, &Session { siri_token: None, ..s.clone() }).await {
-            Some(t) => outcome = call(&method, &url, Some(&t), send_body.as_ref(), timeout).await,
-            None => {
+            SiriLogin::Have(t) => outcome = call(&method, &url, Some(&t), send_body.as_ref(), timeout).await,
+            SiriLogin::NotNow => {
                 give_back(&s.user_id, approval);
                 return json_response(401, json!({"msg": "Token has expired", "message": "Your session has ended. Please log in again."}));
+            }
+            SiriLogin::Lost => {
+                give_back(&s.user_id, approval);
+                return end_session(db, &s);
             }
         }
     }
@@ -967,6 +1041,7 @@ mod tests {
     /// A stand-in for siri-api: one cashier (ok@x.com / good), products, the store, bills (quantity 99 = server
     /// fault), damaged returns (always a server fault).
     async fn fake_siri(seen: std::sync::Arc<Mutex<Vec<(String, Value)>>>) -> String {
+        use axum::response::IntoResponse;
         use axum::routing::{get, post};
         use axum::{Json, Router};
         let note = move |what: &str, body: Value| seen.lock().unwrap().push((what.to_string(), body));
@@ -981,9 +1056,18 @@ mod tests {
                     (StatusCode::UNAUTHORIZED, Json(json!({"message": "Invalid email or password"})))
                 }
             }))
-            .route("/api/store/config", get(|| async { Json(json!({"switches": {"rust_front": true, "rust_direct": true}})) }))
+            .route("/api/store/config", get(|h: HeaderMap| async move {
+                let bearer = h.get("authorization").and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
+                let ok = Json(json!({"switches": {"rust_front": true, "rust_direct": true}}));
+                match bearer.as_str() {
+                    // a login in its last 30 minutes: siri-api hands a renewed one back
+                    "Bearer old-tok" => ([("x-access-token", "siri-tok")], ok).into_response(),
+                    "Bearer gone-tok" => (StatusCode::UNAUTHORIZED, Json(json!({"error": "token_expired"}))).into_response(),
+                    _ => ok.into_response(),
+                }
+            }))
             .route("/api/store/products", get(move |h: HeaderMap| async move {
-                if !authed(&h) { return (StatusCode::UNAUTHORIZED, Json(json!({}))); }
+                if !authed(&h) { return (StatusCode::UNAUTHORIZED, Json(json!({"message": "Token has expired", "error": "token_expired"}))); }
                 (StatusCode::OK, Json(json!([{"id": "p1", "name": "Ring", "stock": 5}])))
             }))
             .route("/api/store/me", get(|| async { Json(json!({"store": {"id": "s1", "name": "Mypadu"}})) }))
@@ -1076,6 +1160,38 @@ mod tests {
         let damage_rid = seen.lock().unwrap().iter().find(|(k, _)| k == "damage").unwrap().1["_client_request_id"].clone();
         let kept_rid: String = db.with_conn(|c| c.query_row("SELECT request_id FROM offline_actions", [], |r| r.get(0))).unwrap();
         assert_eq!(json!(kept_rid), damage_rid);
+
+        // the "waiting to be sent" note asks without a login
+        let (code, note) = read(handle_in(req("GET", "/api/offline/status", None, Value::Null), db, true).await).await;
+        assert_eq!(code, 200, "{note}");
+
+        // the background keep-alive: a login near its end is renewed, a dead one is dropped
+        let tok_of = |screen_token: &str| session(db, screen_token).and_then(|s| s.siri_token);
+        let set_tok = |tok: &str| { let _ = db.with_conn(|c| c.execute("UPDATE sessions SET siri_token = ?1", params![tok])); };
+        assert_eq!(tok_of(&t).as_deref(), Some("siri-tok"));
+        set_tok("old-tok");
+        keep_logins_fresh(db).await;
+        assert_eq!(tok_of(&t).as_deref(), Some("siri-tok"), "renewed token kept");
+        set_tok("gone-tok");
+        keep_logins_fresh(db).await;
+        assert_eq!(tok_of(&t), None, "a dead login is dropped");
+        set_tok("siri-tok");
+
+        // the login ran out (Kurnool 2026-11-30): the screen is asked to log in, never left working "offline" for ever
+        let (_, again) = read(handle_in(req("POST", "/api/auth/login", None, json!({"email": "ok@x.com", "password": "good"})), db, true).await).await;
+        let t3 = again["access_token"].as_str().unwrap().to_string();
+        let _ = db.with_conn(|c| c.execute("UPDATE sessions SET siri_token = 'expired-tok'", []));
+        let (code, ended) = read(handle_in(req("GET", "/api/products", Some(&t3), Value::Null), db, true).await).await;
+        assert_eq!((code, ended["code"].clone()), (401, json!("session_ended")), "{ended}");
+        assert_eq!(read(handle_in(req("GET", "/api/auth/check", Some(&t3), Value::Null), db, true).await).await.0, 401,
+                   "the session is gone, so the screen shows the login page");
+        // and a session that already lost its token (the stuck state) is ended at its next request
+        let (code, ended) = read(handle_in(req("GET", "/api/products", Some(&t), Value::Null), db, true).await).await;
+        assert_eq!((code, ended["code"].clone()), (401, json!("session_ended")), "{ended}");
+        let (_, fresh) = read(handle_in(req("POST", "/api/auth/login", None, json!({"email": "ok@x.com", "password": "good"})), db, true).await).await;
+        let t = fresh["access_token"].as_str().unwrap().to_string();
+        let (code, _) = read(handle_in(req("GET", "/api/products", Some(&t), Value::Null), db, true).await).await;
+        assert_eq!(code, 200, "after logging in again everything works online");
 
         // offline: the copy logs in (no Python), reads come from memory, the rest says "needs internet"
         db.upsert_offline_logins(&[json!({"email": "ok@x.com", "id": "u1", "name": "Ravi", "role": "billing_user",
