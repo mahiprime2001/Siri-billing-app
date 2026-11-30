@@ -20,3 +20,10 @@ commands.allow = ["get_billing_pause"]
 identifier = "allow-set-log-context"
 description = "Allows invoking the set_log_context command"
 commands.allow = ["set_log_context"]
+
+# The screen calls this right before an update installs (update_relaunch.rs). Missing in 1.0.224-1.0.226: the ACL
+# refused it silently, so the backend was not stopped and the "reopen the app" helper never started.
+[[permission]]
+identifier = "allow-prepare-update-install"
+description = "Allows invoking the prepare_update_install command"
+commands.allow = ["prepare_update_install"]

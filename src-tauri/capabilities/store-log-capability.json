@@ -6,6 +6,7 @@
     "allow-write-store-log",
     "allow-set-log-context",
     "allow-shadow-barcode-check",
-    "allow-get-billing-pause"
+    "allow-get-billing-pause",
+    "allow-prepare-update-install"
   ]
 }

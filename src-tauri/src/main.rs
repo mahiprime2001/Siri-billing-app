@@ -868,3 +868,62 @@ mod key_tests {
         assert_ne!(a, b);
     }
 }
+
+#[cfg(test)]
+mod acl_tests {
+    use std::path::Path;
+
+    fn files(dir: &Path, out: &mut Vec<std::path::PathBuf>) {
+        for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+            let p = e.path();
+            if p.is_dir() {
+                files(&p, out);
+            } else if p.extension().map(|x| x == "ts" || x == "tsx").unwrap_or(false) {
+                out.push(p);
+            }
+        }
+    }
+
+    /// 1.0.224-1.0.226 called `prepare_update_install` with no ACL permission: Tauri refused it silently and the
+    /// "reopen after update" helper never ran. Every command the screens invoke must be allowed by a permission that
+    /// a capability grants.
+    #[test]
+    fn every_command_the_screens_invoke_is_allowed() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let mut sources = Vec::new();
+        for d in ["../app", "../components", "../lib", "../hooks"] {
+            files(&root.join(d), &mut sources);
+        }
+        let mut invoked = std::collections::BTreeSet::new();
+        for f in sources {
+            let text = std::fs::read_to_string(&f).unwrap_or_default();
+            for part in text.split("invoke").skip(1) {
+                let rest = part.trim_start_matches(|c: char| c == '<' || c.is_alphanumeric() || c == '>' || c == '_' || c == '[' || c == ']');
+                let Some(rest) = rest.strip_prefix('(') else { continue };
+                let rest = rest.trim_start();
+                let Some(q) = rest.chars().next().filter(|c| *c == '\'' || *c == '"') else { continue };
+                if let Some(name) = rest[1..].split(q).next().filter(|n| !n.is_empty() && n.chars().all(|c| c.is_ascii_lowercase() || c == '_')) {
+                    invoked.insert(name.to_string());
+                }
+            }
+        }
+        assert!(invoked.contains("prepare_update_install"), "the scan found {invoked:?}");
+        let mut granted = String::new();
+        for e in std::fs::read_dir(root.join("capabilities")).unwrap().flatten() {
+            granted += &std::fs::read_to_string(e.path()).unwrap_or_default();
+        }
+        let mut perms = String::new();
+        for e in std::fs::read_dir(root.join("permissions")).unwrap().flatten() {
+            perms += &std::fs::read_to_string(e.path()).unwrap_or_default();
+        }
+        for cmd in invoked {
+            let allowed = perms.split("[[permission]]").any(|block| {
+                block.contains(&format!("\"{cmd}\"")) && block.lines().find_map(|l| l.trim().strip_prefix("identifier = \""))
+                    .and_then(|id| id.split('"').next())
+                    .map(|id| granted.contains(&format!("\"{id}\"")))
+                    .unwrap_or(false)
+            });
+            assert!(allowed, "the screens invoke `{cmd}` but no granted permission allows it (permissions/*.toml + capabilities/*.json)");
+        }
+    }
+}
