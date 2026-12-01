@@ -146,12 +146,10 @@ export default function Updater() {
           logEvent('info', 'update', 'morning check: this is the newest version');
           return;
         }
-        logEvent('info', 'update', `morning check: version ${update.version} found, installing it`);
-
-        currentUpdate.current = update;
-        setUpdateInfo({ version: update.version, notes: update.body || '' });
-        setAutomatic(true);
-        await install(update, true);
+        // The update window before the billing screen (startup_update.rs) already offered this version when the app
+        // opened; the cashier said No or Skip. Offer it again later in the day with the blue box, not now.
+        logEvent('info', 'update', `morning check: version ${update.version} exists (offered at start); asking again later`);
+        nextAnnounceAt.current = Date.now() + MUTE_AFTER_LATER_MS;
       } catch (error) {
         console.error('Automatic update check failed:', error);
         logEvent('warn', 'update', `morning check failed (retry in 5 min): ${String(error).slice(0, 200)}`);

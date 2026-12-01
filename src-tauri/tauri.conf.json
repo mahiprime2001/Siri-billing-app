@@ -21,7 +21,8 @@
         "maximized": true,
         "center": true,
         "decorations": true,
-        "devtools": true
+        "devtools": true,
+        "visible": false
       }
     ],
     "security": {
@@ -29,7 +30,8 @@
       "capabilities": [
         "main-capability",
         "default-capabilities",
-        "store-log-capability"
+        "store-log-capability",
+        "startup-capability"
       ]
     },
     "withGlobalTauri": true

@@ -33,3 +33,9 @@ commands.allow = ["prepare_update_install"]
 identifier = "allow-remote-help"
 description = "Allows answering a remote-help request and ending a remote-help session"
 commands.allow = ["remote_respond", "remote_end"]
+
+# The update window before the billing screen (startup_update.rs, public/startup.html).
+[[permission]]
+identifier = "allow-startup-update"
+description = "Allows the startup update window to read its state, skip, or install"
+commands.allow = ["startup_state", "startup_skip", "startup_install"]

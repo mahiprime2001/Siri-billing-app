@@ -1,0 +1,77 @@
+<!doctype html>
+<!-- The small window shown before the billing screen (src-tauri/src/startup_update.rs). Plain HTML on purpose:
+     the app's screens (and their own updater) must not load here. -->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Siri Billing App</title>
+<style>
+  :root { color-scheme: light; }
+  * { box-sizing: border-box; }
+  body { margin: 0; font: 14px/1.45 "Segoe UI", system-ui, sans-serif; color: #0f172a; background: #fff;
+         height: 100vh; display: flex; flex-direction: column; justify-content: center; padding: 20px 24px; user-select: none; }
+  h1 { font-size: 16px; margin: 0 0 6px; }
+  p { margin: 0 0 10px; color: #334155; }
+  .muted { color: #64748b; font-size: 12px; }
+  .note { background: #fef3c7; color: #78350f; border-radius: 6px; padding: 6px 10px; font-size: 12px; margin-bottom: 10px; }
+  .bar { height: 8px; background: #e2e8f0; border-radius: 4px; overflow: hidden; margin: 8px 0 6px; }
+  .bar > div { height: 100%; width: 0; background: #2563eb; transition: width .25s; }
+  .row { display: flex; gap: 10px; justify-content: flex-end; margin-top: 12px; }
+  button { font: inherit; padding: 7px 16px; border-radius: 7px; border: 1px solid #cbd5e1; background: #fff; cursor: pointer; }
+  button.primary { background: #16a34a; border-color: #16a34a; color: #fff; font-weight: 600; }
+  .spin { width: 16px; height: 16px; border: 2px solid #cbd5e1; border-top-color: #2563eb; border-radius: 50%;
+          display: inline-block; vertical-align: -3px; margin-right: 8px; animation: s 0.8s linear infinite; }
+  @keyframes s { to { transform: rotate(360deg); } }
+</style>
+</head>
+<body>
+<div id="note" class="note" hidden></div>
+<div id="view"><h1><span class="spin"></span>Checking for updates…</h1><p class="muted">The app opens in a moment.</p></div>
+<script>
+  const T = window.__TAURI__;
+  const view = document.getElementById("view");
+  const noteEl = document.getElementById("note");
+  const esc = (s) => String(s ?? "").replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
+  const call = (cmd) => T.core.invoke(cmd).catch((e) => console.warn(cmd, e));
+  let phase = "";
+
+  function show(s) {
+    if (!s) return;
+    if (s.note) { noteEl.textContent = s.note; noteEl.hidden = false; }
+    if (s.phase === phase && s.phase !== "downloading") return;
+    phase = s.phase;
+    if (s.phase === "checking") {
+      view.innerHTML = `<h1><span class="spin"></span>Checking for updates…</h1><p class="muted">Version ${esc(s.current)} · the app opens in a moment.</p>`;
+    } else if (s.phase === "downloading") {
+      const bar = document.getElementById("pct");
+      if (bar) { bar.style.width = `${s.percent || 0}%`; document.getElementById("pcttxt").textContent = `${s.percent || 0}%${s.mb ? ` · ${s.mb} MB` : ""}`; return; }
+      view.innerHTML = `<h1>Downloading the new version ${esc(s.version)}…</h1>
+        <div class="bar"><div id="pct" style="width:${s.percent || 0}%"></div></div>
+        <p class="muted" id="pcttxt">${s.percent || 0}%</p>
+        <div class="row"><button id="skip">Skip, open the app</button></div>`;
+      document.getElementById("skip").onclick = () => call("startup_skip");
+    } else if (s.phase === "ready") {
+      view.innerHTML = `<h1>Version ${esc(s.version)} is ready</h1>
+        <p>Install it now? The app closes, Windows may ask <b>"Do you want to allow this app to make changes?"</b> — press <b>Yes</b> —
+           and the app opens again, updated. It takes about a minute.</p>
+        <div class="row"><button id="no">No, open the app</button><button id="yes" class="primary">Yes, install</button></div>`;
+      document.getElementById("no").onclick = () => call("startup_skip");
+      document.getElementById("yes").onclick = (e) => { e.target.disabled = true; call("startup_install"); };
+      document.getElementById("yes").focus();
+    } else if (s.phase === "installing") {
+      view.innerHTML = `<h1><span class="spin"></span>Installing ${esc(s.version)}…</h1>
+        <p>If Windows asks <b>"Do you want to allow this app to make changes?"</b>, press <b>Yes</b>.
+           The app opens again by itself when it is done.</p>`;
+    } else if (s.phase === "error") {
+      view.innerHTML = `<h1>The update could not start</h1><p>${esc(s.message)}</p><p class="muted">Opening the app…</p>`;
+    }
+  }
+
+  if (T) {
+    T.event.listen("startup-update", (e) => show(e.payload));
+    T.core.invoke("startup_state").then(show).catch(() => {});
+  }
+</script>
+</body>
+</html>

@@ -35,6 +35,7 @@ mod port_guard;
 mod update_relaunch;
 mod remote;
 mod remote_screen;
+mod startup_update;
 
 /// A fresh random key each start: proves to the local Python backend that a session request comes from the front door.
 /// 32 random bytes from SQLite's randomness (seeded from the operating system's secure random source).
@@ -63,6 +64,11 @@ pub fn siri_api_base() -> &'static str {
         Box::leak(v.into_boxed_str())
     });
     *BASE
+}
+
+/// The Python backend's "please stop" address (used before an update installs).
+pub fn backend_shutdown_url() -> String {
+    backend_url("/api/shutdown")
 }
 
 fn backend_url(path: &str) -> String {
@@ -549,6 +555,10 @@ fn main() {
 
     tauri::Builder::default()
         .plugin(tauri_plugin_single_instance::init(|app, _argv, _cwd| {
+            if let Some(w) = app.get_webview_window("startup").filter(|_| !startup_update::is_done()) {
+                let _ = w.set_focus();
+                return;
+            }
             if let Some(window) = app.get_webview_window("main") {
                 let _ = window.show();
                 let _ = window.unminimize();
@@ -581,6 +591,9 @@ fn main() {
             prepare_update_install,
             remote::remote_respond,
             remote::remote_end,
+            startup_update::startup_state,
+            startup_update::startup_skip,
+            startup_update::startup_install,
             print_html_native,      // ✅ NEW
             list_printers_native,   // ✅ NEW
             set_log_context,
@@ -609,6 +622,9 @@ fn main() {
                 store_log::init(app_data_dir.join("logs"), app.package_info().version.to_string());
                 store_log::event("info", "app", &format!("app started version={}", app.package_info().version));
                 store_log::start_background();
+                // updates before the billing screen: a small window checks/downloads/asks first; the billing window
+                // (hidden at start, tauri.conf.json) opens when it is done (startup_update.rs)
+                startup_update::begin(app.app_handle(), app_data_dir.clone());
                 shadow::start(app_data_dir.clone());
                 // The Flask sidecar keeps its data in `data/` next to the exe and reads this file
                 // before creating a bill (see backend/utils/billing_pause.py).

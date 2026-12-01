@@ -1,0 +1,11 @@
+{
+  "identifier": "startup-capability",
+  "description": "The small update window shown before the billing screen (startup_update.rs)",
+  "windows": [
+    "startup"
+  ],
+  "permissions": [
+    "core:event:default",
+    "allow-startup-update"
+  ]
+}
