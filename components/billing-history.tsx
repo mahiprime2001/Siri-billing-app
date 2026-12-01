@@ -2,6 +2,7 @@
 
 import { useState, useEffect, useCallback, useMemo, useRef, type MouseEvent } from "react"
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card"
+import { HISTORY_DAYS, historyFirstDay, inHistoryWindow } from "@/lib/history-window"
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
@@ -421,6 +422,12 @@ export function BillingHistory({ currentStore, onEditInvoice }: BillingHistoryPr
 
         // A short page means we've reached the end of this store's history.
         if (bills.length < HISTORY_PAGE_SIZE) break
+        // Only the last HISTORY_DAYS days are shown: once this page reaches older bills, nothing older is needed.
+        const firstDay = historyFirstDay(getTodayIstDateKey())
+        if (bills.some((b) => {
+          const key = getIstDateKey(b.timestamp || b.createdAt || "")
+          return key !== "" && !inHistoryWindow(key, firstDay)
+        })) break
 
         offset += HISTORY_PAGE_SIZE
         await new Promise((resolve) => setTimeout(resolve, HISTORY_PAGE_INTERVAL_MS))
@@ -618,9 +625,10 @@ export function BillingHistory({ currentStore, onEditInvoice }: BillingHistoryPr
 
   const groupedInvoices = useMemo<DayInvoiceGroup[]>(() => {
     const map = new Map<string, Invoice[]>()
+    const firstDay = historyFirstDay(getTodayIstDateKey())
     filteredInvoices.forEach((invoice) => {
       const dateKey = getIstDateKey(invoice.timestamp || invoice.createdAt || "")
-      if (!dateKey) return
+      if (!dateKey || !inHistoryWindow(dateKey, firstDay)) return // older than the last HISTORY_DAYS days: never shown
       const list = map.get(dateKey) || []
       list.push(invoice)
       map.set(dateKey, list)
@@ -1474,7 +1482,9 @@ const handleOpenDayReportDialog = async (group: DayInvoiceGroup, event?: MouseEv
       <Card>
         <CardHeader>
           <CardTitle>Billing History</CardTitle>
-          <CardDescription>View and manage all invoices for {currentStore.name}</CardDescription>
+          <CardDescription>
+            Bills of the last {HISTORY_DAYS} days (today and the {HISTORY_DAYS - 1} days before) for {currentStore.name}
+          </CardDescription>
           <div className="flex items-center space-x-2 mt-4">
             <div className="relative flex-1 max-w-sm">
               <Search className="absolute left-3 top-1/2 transform -translate-y-1/2 text-gray-400 h-4 w-4" />
@@ -1491,10 +1501,12 @@ const handleOpenDayReportDialog = async (group: DayInvoiceGroup, event?: MouseEv
           </div>
         </CardHeader>
         <CardContent>
-          {filteredInvoices.length === 0 ? (
+          {groupedInvoices.length === 0 ? (
             <div className="text-center py-8">
               <p className="text-muted-foreground">
-                {searchTerm ? "No invoices found matching your search" : "No invoices yet"}
+                {searchTerm
+                  ? `No invoices from the last ${HISTORY_DAYS} days match your search`
+                  : `No invoices in the last ${HISTORY_DAYS} days`}
               </p>
             </div>
           ) : (
