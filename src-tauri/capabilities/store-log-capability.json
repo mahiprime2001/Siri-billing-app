@@ -7,6 +7,7 @@
     "allow-set-log-context",
     "allow-shadow-barcode-check",
     "allow-get-billing-pause",
-    "allow-prepare-update-install"
+    "allow-prepare-update-install",
+    "allow-remote-help"
   ]
 }

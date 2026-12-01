@@ -33,6 +33,8 @@ mod offline_actions;
 mod direct;
 mod port_guard;
 mod update_relaunch;
+mod remote;
+mod remote_screen;
 
 /// A fresh random key each start: proves to the local Python backend that a session request comes from the front door.
 /// 32 random bytes from SQLite's randomness (seeded from the operating system's secure random source).
@@ -50,6 +52,18 @@ fn one_time_key() -> String {
 /// Where the Python backend answers: 8080 normally, 8081 when the Rust front door holds 8080 (front_door.rs).
 static BACKEND_PORT: std::sync::atomic::AtomicU16 = std::sync::atomic::AtomicU16::new(8080);
 static FRONT_KEY: std::sync::LazyLock<String> = std::sync::LazyLock::new(one_time_key);
+
+/// Where siri-api is: https://api.ifleon.com. `SIRI_API_BASE` points a TEST copy of the app at a local siri-api
+/// (store PCs never set it).
+pub fn siri_api_base() -> &'static str {
+    static BASE: std::sync::LazyLock<&'static str> = std::sync::LazyLock::new(|| {
+        let v = std::env::var("SIRI_API_BASE").ok().map(|s| s.trim().trim_end_matches('/').to_string())
+            .filter(|s| s.starts_with("http://") || s.starts_with("https://"))
+            .unwrap_or_else(|| "https://api.ifleon.com".to_string());
+        Box::leak(v.into_boxed_str())
+    });
+    *BASE
+}
 
 fn backend_url(path: &str) -> String {
     format!("http://localhost:{}{}", BACKEND_PORT.load(std::sync::atomic::Ordering::Relaxed), path)
@@ -565,6 +579,8 @@ fn main() {
             check_for_updates,
             install_update,
             prepare_update_install,
+            remote::remote_respond,
+            remote::remote_end,
             print_html_native,      // ✅ NEW
             list_printers_native,   // ✅ NEW
             set_log_context,
@@ -615,14 +631,14 @@ fn main() {
                 if use_front_door {
                     BACKEND_PORT.store(front_door::BACKEND_PORT_BEHIND, std::sync::atomic::Ordering::Relaxed);
                     offline_answers::set_front_key(FRONT_KEY.clone());
-                    offline_answers::start_watch("https://api.ifleon.com");
+                    offline_answers::start_watch(siri_api_base());
                     front_door::start(front_door::FRONT_PORT, front_door::BACKEND_PORT_BEHIND);
                     // piece 2: Rust's own database, copied from siri-api every 5 minutes
                     if let Some(py_data) = std::env::current_exe().ok().and_then(|p| p.parent().map(|d| d.join("data"))) {
                         rust_sync::start(py_data.clone());
                         // piece 4: offline bills are numbered and queued by Rust, and sent through siri-api when online
                         offline_answers::set_python_dir(py_data.clone());
-                        offline_bills::start_replay(py_data.clone(), "https://api.ifleon.com");
+                        offline_bills::start_replay(py_data.clone(), siri_api_base());
                         // piece 6: with `rust_direct` on too, Rust talks to siri-api itself and Python is not started,
                         // unless Python's own offline queues still hold work from before (Python must send it first)
                         let own = front_door::own_decision_file(&app_data_dir);
@@ -635,7 +651,7 @@ fn main() {
                                 store_log::event("warn", "direct",
                                                  "rust_direct is on, but the Python side still has queued work: starting Python this time");
                             } else {
-                                direct::start("https://api.ifleon.com", own);
+                                direct::start(siri_api_base(), own);
                             }
                         }
                     }
@@ -643,6 +659,8 @@ fn main() {
                 let mode = if direct::is_direct() { "rust direct (no python)" }
                            else if use_front_door { "rust front door" } else { "python only" };
                 store_log::event("info", "front", &format!("mode={mode}"));
+                // remote help: this PC checks siri-api for an admin asking to connect (remote.rs)
+                remote::start(app.app_handle().clone());
 
                 info!("=================================================");
                 info!("🔄 Updater Configuration");

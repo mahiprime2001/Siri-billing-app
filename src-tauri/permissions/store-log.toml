@@ -27,3 +27,9 @@ commands.allow = ["set_log_context"]
 identifier = "allow-prepare-update-install"
 description = "Allows invoking the prepare_update_install command"
 commands.allow = ["prepare_update_install"]
+
+# Remote help (remote.rs): the cashier's Allow / Deny and End.
+[[permission]]
+identifier = "allow-remote-help"
+description = "Allows answering a remote-help request and ending a remote-help session"
+commands.allow = ["remote_respond", "remote_end"]

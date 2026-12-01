@@ -18,7 +18,7 @@ use serde_json::Value;
 use crate::offline_db::OfflineDb;
 use crate::{shadow, store_log};
 
-const API_BASE: &str = "https://api.ifleon.com";
+// siri-api: crate::siri_api_base() (https://api.ifleon.com unless a test copy sets SIRI_API_BASE)
 const INTERVAL: Duration = Duration::from_secs(300);
 const FIRST_DELAY: Duration = Duration::from_secs(20);
 
@@ -33,7 +33,7 @@ pub fn start(python_data_dir: PathBuf) {
         thread::sleep(FIRST_DELAY);
         loop {
             if let Some(db) = shadow::database() {
-                run_once(db, &python_data_dir, API_BASE);
+                run_once(db, &python_data_dir, crate::siri_api_base());
             }
             thread::sleep(INTERVAL);
         }

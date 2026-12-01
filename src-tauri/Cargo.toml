@@ -35,7 +35,7 @@ reqwest = { version = "0.11", features = ["blocking", "rustls-tls", "stream", "j
 tauri-plugin-printer-v2 = "0.2.4"
 webview2-com = "0.38.2"
 windows-core = "0.61"
-windows = "0.61"
+windows = { version = "0.61", features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_UI_WindowsAndMessaging", "Win32_UI_Input_KeyboardAndMouse"] }
 tauri-plugin-single-instance = "2.4.0"
 # Local database for the Rust offline mode (bundled = no system SQLite needed on store PCs).
 rusqlite = { version = "0.32", features = ["bundled"] }
@@ -48,3 +48,6 @@ hmac = "0.12"
 sha2 = "0.10"
 sha1 = "0.10"
 hex = "0.4"
+webrtc = "0.12"
+openh264 = "0.9"
+bytes = "1"

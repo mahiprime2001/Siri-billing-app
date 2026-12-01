@@ -55,3 +55,23 @@ test("it looks at most once per interval", () => {
   assert.equal(shouldAnnounceUpdate({ ...announce, nextAnnounceAt: announce.now + 1 }), false)
   assert.equal(shouldAnnounceUpdate({ ...announce, nextAnnounceAt: announce.now }), true)
 })
+
+import { judgeUpdateAttempt } from "./update-policy.ts"
+
+const at = "2026-12-01T05:14:39.000Z"
+const now = Date.parse(at) + 20_000
+
+test("the next start after an install tells whether it worked", () => {
+  const a = { from: "1.0.223", to: "1.0.227", at }
+  assert.deepEqual(judgeUpdateAttempt(a, "1.0.227", now), { kind: "installed", attempt: a })
+  assert.deepEqual(judgeUpdateAttempt(a, "1.0.223", now), { kind: "failed", attempt: a }, "still the old version")
+  assert.deepEqual(judgeUpdateAttempt(a, "1.0.228", now), { kind: "none" }, "another version was put on by hand")
+})
+
+test("no attempt, a broken one, or one from days ago says nothing", () => {
+  assert.deepEqual(judgeUpdateAttempt(null, "1.0.223", now), { kind: "none" })
+  assert.deepEqual(judgeUpdateAttempt({ from: "1.0.223", to: "", at }, "1.0.223", now), { kind: "none" })
+  assert.deepEqual(judgeUpdateAttempt({ from: "1.0.223", to: "1.0.227", at: "not a date" }, "1.0.223", now), { kind: "none" })
+  const old = { from: "1.0.223", to: "1.0.227", at: "2026-11-27T05:00:00.000Z" }
+  assert.deepEqual(judgeUpdateAttempt(old, "1.0.223", now), { kind: "none" })
+})

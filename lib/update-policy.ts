@@ -49,3 +49,35 @@ export function shouldAnnounceUpdate(c: AnnounceCheck): boolean {
   if (c.lastDoneDay !== c.today) return false // the morning check goes first and handles the new day
   return c.now >= c.nextAnnounceAt
 }
+
+/**
+ * An update the app started installing (saved just before the installer takes over, because on Windows the app is
+ * closed at once and never learns how the install went). Read back at the next start.
+ */
+export interface UpdateAttempt {
+  from: string // the version that was running
+  to: string // the version being installed
+  at: string // when (ISO time)
+}
+
+export type AttemptOutcome =
+  | { kind: "none" }
+  | { kind: "installed"; attempt: UpdateAttempt }
+  | { kind: "failed"; attempt: UpdateAttempt }
+
+/**
+ * What became of the last install, now that the app runs `current` again.
+ *   - this IS the new version: it installed;
+ *   - still the old version: the installer did not finish (most often Windows asked for an administrator and nobody
+ *     approved it). That is the Vastraalaya case of 2026-11-29..12-01: tried every morning, never installed, silent;
+ *   - another version entirely (installed by hand since): nothing to say.
+ * An attempt older than 2 days is ignored (the app was not used for a while; the next morning try decides).
+ */
+export function judgeUpdateAttempt(attempt: UpdateAttempt | null, current: string, now: number): AttemptOutcome {
+  if (!attempt || !attempt.to || !current) return { kind: "none" }
+  const age = now - Date.parse(attempt.at)
+  if (!(age >= 0) || age > 2 * 24 * 60 * 60_000) return { kind: "none" }
+  if (current === attempt.to) return { kind: "installed", attempt }
+  if (current === attempt.from) return { kind: "failed", attempt }
+  return { kind: "none" }
+}

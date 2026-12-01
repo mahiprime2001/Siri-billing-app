@@ -9,6 +9,7 @@ import { useOnlineStatus } from '@/hooks/use-online-status'
 import { useEffect, useState, useRef } from 'react'
 import { useRouter, usePathname } from 'next/navigation'
 import Updater from '@/components/Updater'
+import RemoteHelp from '@/components/RemoteHelp'
 import packageJson from '../package.json'
 import { apiClient } from '@/lib/api-client'
 import VersionDisplay from '@/components/VersionDisplay'
@@ -200,6 +201,9 @@ export default function RootLayout({
 
         {/* ✅ UPDATER COMPONENT - THIS IS CRITICAL! */}
         <Updater/>
+
+        {/* Remote help: Allow/Deny when an admin asks to connect, red bar + End while connected */}
+        <RemoteHelp />
         
         {/* Optional: Version display */}
         {typeof VersionDisplay !== 'undefined' && (

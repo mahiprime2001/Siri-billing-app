@@ -96,6 +96,12 @@ pub fn init(logs_dir: PathBuf, app_version: String) {
     }));
 }
 
+/// This installation's id and app version (the same id the shipped logs use), once `init` ran.
+pub fn device_and_version() -> Option<(String, String)> {
+    let state = STATE.get()?.lock().ok()?;
+    Some((state.device_id.clone(), state.app_version.clone()))
+}
+
 type Snapshot = (PathBuf, Option<PathBuf>, String, String, Context);
 
 fn snapshot() -> Option<Snapshot> {

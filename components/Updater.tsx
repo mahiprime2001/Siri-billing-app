@@ -14,9 +14,12 @@ import {
   localDay,
   shouldAnnounceUpdate,
   shouldRunMorningUpdate,
+  judgeUpdateAttempt,
+  type UpdateAttempt,
 } from '@/lib/update-policy';
 import { isUpdateBusy } from '@/lib/update-busy';
 import OfflineQueueNote from '@/components/OfflineQueueNote';
+import { logEvent } from '@/lib/store-log';
 
 /**
  * How updates reach a store (the rule lives in lib/update-policy.ts):
@@ -31,6 +34,27 @@ const DAY_KEY = 'siri-auto-update-day';
 function readDoneDay(): string | null {
   try {
     return window.localStorage.getItem(DAY_KEY);
+  } catch {
+    return null;
+  }
+}
+
+const ATTEMPT_KEY = 'siri-update-attempt';
+
+/** The install about to start (read back at the next start to tell whether it worked). */
+function writeAttempt(a: UpdateAttempt | null) {
+  try {
+    if (a) window.localStorage.setItem(ATTEMPT_KEY, JSON.stringify(a));
+    else window.localStorage.removeItem(ATTEMPT_KEY);
+  } catch {
+    /* nothing to remember: the next start just says nothing */
+  }
+}
+
+function readAttempt(): UpdateAttempt | null {
+  try {
+    const raw = window.localStorage.getItem(ATTEMPT_KEY);
+    return raw ? (JSON.parse(raw) as UpdateAttempt) : null;
   } catch {
     return null;
   }
@@ -74,7 +98,28 @@ export default function Updater() {
       return;
     }
 
-    getVersion().then(setAppVersion).catch(() => undefined);
+    getVersion()
+      .then((current) => {
+        setAppVersion(current);
+        const outcome = judgeUpdateAttempt(readAttempt(), current, Date.now());
+        writeAttempt(null);
+        if (outcome.kind === 'installed') {
+          logEvent('info', 'update', `update installed: ${outcome.attempt.from} -> ${current}`);
+        } else if (outcome.kind === 'failed') {
+          const a = outcome.attempt;
+          logEvent('error', 'update',
+            `update to ${a.to} was started at ${a.at} but this PC is still on ${current}: the installer did not finish ` +
+            '(usually Windows asked for an administrator and nobody approved it)');
+          void message(
+            `The app tried to update to version ${a.to}, but Windows did not let the update install. ` +
+              'This usually means Windows asked for permission (or an administrator password) and it was not given.\n\n' +
+              'Please ask the person who looks after this computer to press "Check for updates" (bottom left) and ' +
+              'approve the Windows box. Billing keeps working on this version meanwhile.',
+            { title: 'Update not installed', kind: 'warning' },
+          );
+        }
+      })
+      .catch(() => undefined);
 
     // ---- the once-a-day automatic update
     const morningCheck = async () => {
@@ -97,7 +142,11 @@ export default function Updater() {
         const update = await check();
         writeDoneDay(today); // the check itself worked: no more automatic checks today, whatever it found
         nextAnnounceAt.current = Date.now() + ANNOUNCE_EVERY_MS;
-        if (!update || !update.available) return;
+        if (!update || !update.available) {
+          logEvent('info', 'update', 'morning check: this is the newest version');
+          return;
+        }
+        logEvent('info', 'update', `morning check: version ${update.version} found, installing it`);
 
         currentUpdate.current = update;
         setUpdateInfo({ version: update.version, notes: update.body || '' });
@@ -105,6 +154,7 @@ export default function Updater() {
         await install(update, true);
       } catch (error) {
         console.error('Automatic update check failed:', error);
+        logEvent('warn', 'update', `morning check failed (retry in 5 min): ${String(error).slice(0, 200)}`);
         retryNotBefore.current = Date.now() + RETRY_AFTER_CHECK_FAILURE_MS;
       } finally {
         running.current = false;
@@ -179,6 +229,7 @@ export default function Updater() {
       let received = 0;
       // Download first, then let Rust stop the backend and start the "reopen the app" helper, then install.
       // On Windows the install step ends this app at once, so nothing after `update.install()` runs there.
+      logEvent('info', 'update', `downloading ${update.version} (${auto ? 'morning' : 'Install Now'})`);
       await update.download((event) => {
         switch (event.event) {
           case 'Started':
@@ -205,6 +256,8 @@ export default function Updater() {
           okLabel: 'Install Now',
         });
       }
+      logEvent('info', 'update', `downloaded ${update.version} (${Math.round(received / 1024)} KB): starting the installer`);
+      writeAttempt({ from: (await getVersion().catch(() => '')) || '', to: update.version, at: new Date().toISOString() });
       try {
         await invoke('prepare_update_install', { version: update.version });
       } catch (e) {
@@ -215,6 +268,8 @@ export default function Updater() {
       await relaunch();
     } catch (error) {
       console.error('Update installation failed:', error);
+      writeAttempt(null);
+      logEvent('error', 'update', `update to ${update.version} failed before the installer: ${String(error).slice(0, 200)}`);
       downloading.current = false;
       setDownloadInProgress(false);
       setDownloadProgress(0);
