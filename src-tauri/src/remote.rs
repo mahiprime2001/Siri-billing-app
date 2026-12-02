@@ -34,7 +34,6 @@ use webrtc::track::track_local::TrackLocal;
 
 use crate::store_log;
 
-const FRAME_EVERY: Duration = Duration::from_millis(100); // 10 pictures a second
 const KEYFRAME_EVERY: u32 = 50;                           // a full picture every 5 s (repairs a lost packet)
 const BITRATE: u32 = 1_200_000;
 const HELLO_EVERY: Duration = Duration::from_secs(300);
@@ -60,6 +59,10 @@ struct Active {
 static APP: OnceLock<AppHandle> = OnceLock::new();
 static PENDING: Mutex<Option<Pending>> = Mutex::new(None);
 static ACTIVE: tokio::sync::Mutex<Option<Active>> = tokio::sync::Mutex::const_new(None);
+
+pub fn app() -> Option<&'static AppHandle> {
+    APP.get()
+}
 
 fn api() -> String {
     crate::siri_api_base().to_string()
@@ -193,6 +196,10 @@ async fn on_message(m: &Value) {
             let sdp = body.get("sdp").and_then(Value::as_str).unwrap_or("").to_string();
             let pc = ACTIVE.lock().await.as_ref().filter(|a| a.session_id == sid).map(|a| a.pc.clone());
             if let Some(pc) = pc {
+                // only an offer still waiting takes an answer; a repeat of one already applied is skipped
+                if pc.signaling_state() != webrtc::peer_connection::signaling_state::RTCSignalingState::HaveLocalOffer {
+                    return;
+                }
                 let candidates = sdp.lines().filter(|l| l.contains("a=candidate")).map(|l| {
                     l.split_whitespace().nth(4).unwrap_or("?").to_string() + " " + l.split_whitespace().nth(7).unwrap_or("?")
                 }).collect::<Vec<_>>();
@@ -303,6 +310,19 @@ async fn connect(p: Pending) -> Result<(), String> {
         Box::pin(async {})
     }));
 
+    // the tools: shortcuts, typing, files, PC info, printers, chat, quality, screen (remote_tools.rs)
+    let tools = pc.create_data_channel("tools", None).await.map_err(|e| e.to_string())?;
+    tools.on_open(Box::new(|| Box::pin(async { crate::remote_tools::reply(crate::remote_tools::hello()).await })));
+    tools.on_message(Box::new(|msg: DataChannelMessage| {
+        let v = serde_json::from_slice::<Value>(&msg.data).ok();
+        Box::pin(async move {
+            if let Some(v) = v {
+                tokio::spawn(crate::remote_tools::on_message(v));
+            }
+        })
+    }));
+    crate::remote_tools::set_channel(Some(tools));
+
     let stop_flag = Arc::new(AtomicBool::new(false));
     {
         let (sid, admin, track, keyframe, stop_flag) =
@@ -367,17 +387,22 @@ fn stream(track: Arc<TrackLocalStaticSample>, keyframe: Arc<AtomicBool>, stop: A
             use openh264::formats::{BgraSliceU8, YUVBuffer};
             use openh264::OpenH264API;
 
-            let make = || -> Result<(crate::remote_screen::Capturer, Encoder, YUVBuffer), String> {
-                let cap = crate::remote_screen::Capturer::new()?;
+            // the admin's choice of screen and quality (remote_tools.rs); a change starts the encoder over
+            let wanted = || (crate::remote_screen::current_monitor(),
+                             crate::remote_tools::QUALITY.load(Ordering::Relaxed));
+            let make = |monitor, quality: u8| -> Result<(crate::remote_screen::Capturer, Encoder, YUVBuffer), String> {
+                let (max_w, fps, bps) = crate::remote_tools::quality_settings(quality);
+                let cap = crate::remote_screen::Capturer::for_monitor(monitor, max_w)?;
                 let cfg = EncoderConfig::new()
-                    .bitrate(BitRate::from_bps(BITRATE))
-                    .max_frame_rate(FrameRate::from_hz(10.0))
+                    .bitrate(BitRate::from_bps(bps))
+                    .max_frame_rate(FrameRate::from_hz(fps))
                     .usage_type(UsageType::ScreenContentRealTime);
                 let enc = Encoder::with_api_config(OpenH264API::from_source(), cfg).map_err(|e| e.to_string())?;
                 let yuv = YUVBuffer::new(cap.size.0 as usize, cap.size.1 as usize);
                 Ok((cap, enc, yuv))
             };
-            let (mut cap, mut enc, mut yuv) = match make() {
+            let mut now = wanted();
+            let (mut cap, mut enc, mut yuv) = match make(now.0, now.1) {
                 Ok(x) => x,
                 Err(e) => {
                     store_log::event("error", "remote", &format!("screen capture could not start: {e}"));
@@ -385,14 +410,24 @@ fn stream(track: Arc<TrackLocalStaticSample>, keyframe: Arc<AtomicBool>, stop: A
                 }
             };
             store_log::event("info", "remote", &format!("sending the screen {:?} as {:?}", cap.screen, cap.size));
+            let mut picked_index = crate::remote_screen::CURRENT_MONITOR.load(Ordering::Relaxed);
             let mut n: u32 = 0;
+            let mut every = Duration::from_secs_f32(1.0 / crate::remote_tools::quality_settings(now.1).1);
             while !stop.load(Ordering::Relaxed) {
                 let t0 = Instant::now();
-                // the screen size changed (another resolution, a projector): start over at the new size
-                if n % 20 == 0 && crate::remote_screen::screen_size() != cap.screen {
-                    if let Ok(x) = make() {
+                // another screen or quality was picked, or the screen changed (resolution, a projector): start over
+                let q = crate::remote_tools::QUALITY.load(Ordering::Relaxed);
+                let screen_changed = n % 20 == 0 && wanted().0 != now.0;
+                let picked = q != now.1 || crate::remote_screen::CURRENT_MONITOR.load(Ordering::Relaxed) != picked_index;
+                if screen_changed || picked {
+                    now = wanted();
+                    picked_index = crate::remote_screen::CURRENT_MONITOR.load(Ordering::Relaxed);
+                    if let Ok(x) = make(now.0, now.1) {
                         (cap, enc, yuv) = x;
+                        every = Duration::from_secs_f32(1.0 / crate::remote_tools::quality_settings(now.1).1);
                         keyframe.store(true, Ordering::Relaxed);
+                        store_log::event("info", "remote", &format!("now sending {:?} as {:?} ({})", cap.screen, cap.size,
+                                                                    crate::remote_tools::quality_name(now.1)));
                     }
                 }
                 let (w, h) = (cap.size.0 as usize, cap.size.1 as usize);
@@ -404,7 +439,7 @@ fn stream(track: Arc<TrackLocalStaticSample>, keyframe: Arc<AtomicBool>, stop: A
                     Ok(bits) => {
                         let data = bits.to_vec();
                         if !data.is_empty() {
-                            let sample = Sample { data: data.into(), duration: FRAME_EVERY, timestamp: SystemTime::now(),
+                            let sample = Sample { data: data.into(), duration: every, timestamp: SystemTime::now(),
                                                   ..Default::default() };
                             if rt.block_on(track.write_sample(&sample)).is_err() {
                                 break;
@@ -414,7 +449,7 @@ fn stream(track: Arc<TrackLocalStaticSample>, keyframe: Arc<AtomicBool>, stop: A
                     Err(e) => store_log::event("warn", "remote", &format!("a picture was not encoded: {e}")),
                 }
                 n = n.wrapping_add(1);
-                if let Some(rest) = FRAME_EVERY.checked_sub(t0.elapsed()) {
+                if let Some(rest) = every.checked_sub(t0.elapsed()) {
                     std::thread::sleep(rest);
                 }
             }
@@ -427,6 +462,7 @@ fn stream(track: Arc<TrackLocalStaticSample>, keyframe: Arc<AtomicBool>, stop: A
 /// End the session here (and tell siri-api when `tell`): the picture stops, the connection closes, the banner goes.
 async fn stop(reason: &str, tell: bool) {
     let taken = ACTIVE.lock().await.take();
+    crate::remote_tools::set_channel(None);
     if let Some(a) = taken {
         a.stop.store(true, Ordering::Relaxed);
         let _ = a.pc.close().await;

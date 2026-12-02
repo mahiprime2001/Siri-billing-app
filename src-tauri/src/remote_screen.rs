@@ -1,7 +1,8 @@
 //! Remote help, the PC's own screen and input (Windows).
 //!
-//! * `Capturer` copies the main screen (with the mouse pointer drawn in) into a BGRA buffer, scaled down so the
+//! * `Capturer` copies one monitor (with the mouse pointer drawn in) into a BGRA buffer, scaled down so the
 //!   picture stays small enough for a shop's internet. Plain GDI: works on every Windows the shops run, no driver.
+//!   `monitors()` lists the screens; the admin picks one, the main screen first.
 //! * `inject` replays the admin's mouse and keyboard with SendInput. Coordinates arrive as 0..1 of the picture, so
 //!   they are independent of the scaling.
 //!   Windows does not let a normal program type into a program "run as administrator" (UIPI), nor into the
@@ -9,14 +10,56 @@
 
 use serde_json::Value;
 
-/// Largest picture width sent (the height follows the screen's shape). Both sides are kept even for H.264.
+/// Largest picture width sent at the normal quality (the height follows the screen's shape).
 pub const MAX_WIDTH: i32 = 1600;
 
-/// (width, height) of the picture for a screen of `sw` x `sh`.
+/// (width, height) of the picture for a screen of `sw` x `sh` at the normal quality.
 pub fn target_size(sw: i32, sh: i32) -> (i32, i32) {
-    let (sw, sh) = (sw.max(2), sh.max(2));
-    let (w, h) = if sw > MAX_WIDTH { (MAX_WIDTH, (sh as i64 * MAX_WIDTH as i64 / sw as i64) as i32) } else { (sw, sh) };
+    target_size_max(sw, sh, MAX_WIDTH)
+}
+
+/// (width, height) of the picture for a screen of `sw` x `sh`, at most `max_w` wide. Both sides even for H.264.
+pub fn target_size_max(sw: i32, sh: i32, max_w: i32) -> (i32, i32) {
+    let (sw, sh, max_w) = (sw.max(2), sh.max(2), max_w.max(2));
+    let (w, h) = if sw > max_w { (max_w, (sh as i64 * max_w as i64 / sw as i64) as i32) } else { (sw, sh) };
     (w & !1, h.max(2) & !1)
+}
+
+/// One screen, in virtual-desktop pixels.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Monitor {
+    pub left: i32,
+    pub top: i32,
+    pub width: i32,
+    pub height: i32,
+    pub primary: bool,
+}
+
+/// The pointer spot for (x, y) = 0..1 of `m`, as SendInput's 0..65535 over the whole virtual desktop
+/// `(vleft, vtop, vwidth, vheight)`.
+pub fn absolute_spot(m: Monitor, virt: (i32, i32, i32, i32), x: f64, y: f64) -> (i32, i32) {
+    let (vl, vt, vw, vh) = (virt.0, virt.1, virt.2.max(2), virt.3.max(2));
+    let px = m.left as f64 + x.clamp(0.0, 1.0) * (m.width - 1).max(0) as f64;
+    let py = m.top as f64 + y.clamp(0.0, 1.0) * (m.height - 1).max(0) as f64;
+    let ax = ((px - vl as f64) * 65535.0 / (vw - 1) as f64).round() as i32;
+    let ay = ((py - vt as f64) * 65535.0 / (vh - 1) as f64).round() as i32;
+    (ax.clamp(0, 65535), ay.clamp(0, 65535))
+}
+
+/// The screen the admin is looking at (index into `monitors()`; 0 = the main screen).
+pub static CURRENT_MONITOR: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// The current screen: the chosen one, or the main one when that is gone.
+pub fn current_monitor() -> Monitor {
+    let list = monitors();
+    let i = CURRENT_MONITOR.load(std::sync::atomic::Ordering::Relaxed);
+    list.get(i).copied().or_else(|| list.first().copied())
+        .unwrap_or(Monitor { left: 0, top: 0, width: 1024, height: 768, primary: true })
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn monitors() -> Vec<Monitor> {
+    vec![]
 }
 
 #[cfg(target_os = "windows")]
@@ -26,14 +69,51 @@ mod win {
     use windows::Win32::UI::Input::KeyboardAndMouse::*;
     use windows::Win32::UI::WindowsAndMessaging::*;
 
+    use windows::Win32::Foundation::{LPARAM, RECT};
+    use windows_core::BOOL;
+    use super::Monitor;
+
     pub struct Capturer {
         screen_dc: HDC,
         mem_dc: HDC,
         bitmap: HBITMAP,
         old: HGDIOBJ,
         bits: *mut u8,
+        pub monitor: Monitor,
         pub screen: (i32, i32),
         pub size: (i32, i32),
+    }
+
+    unsafe extern "system" fn one_monitor(h: HMONITOR, _dc: HDC, _r: *mut RECT, data: LPARAM) -> BOOL {
+        let list = &mut *(data.0 as *mut Vec<Monitor>);
+        let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
+        if GetMonitorInfoW(h, &mut mi).as_bool() {
+            let r = mi.rcMonitor;
+            list.push(Monitor { left: r.left, top: r.top, width: r.right - r.left, height: r.bottom - r.top,
+                                primary: mi.dwFlags & 1 != 0 });
+        }
+        BOOL(1)
+    }
+
+    /// All screens, the main one first.
+    pub fn monitors() -> Vec<Monitor> {
+        let mut list: Vec<Monitor> = Vec::new();
+        unsafe {
+            let _ = EnumDisplayMonitors(None, None, Some(one_monitor), LPARAM(&mut list as *mut _ as isize));
+        }
+        list.sort_by_key(|m| (!m.primary, m.left, m.top));
+        if list.is_empty() {
+            let (w, h) = screen_size();
+            list.push(Monitor { left: 0, top: 0, width: w, height: h, primary: true });
+        }
+        list
+    }
+
+    pub fn virtual_desktop() -> (i32, i32, i32, i32) {
+        unsafe {
+            (GetSystemMetrics(SM_XVIRTUALSCREEN), GetSystemMetrics(SM_YVIRTUALSCREEN),
+             GetSystemMetrics(SM_CXVIRTUALSCREEN), GetSystemMetrics(SM_CYVIRTUALSCREEN))
+        }
     }
 
     // The handles are only used from the one capture thread that owns the Capturer.
@@ -45,8 +125,12 @@ mod win {
 
     impl Capturer {
         pub fn new() -> Result<Self, String> {
-            let screen = screen_size();
-            let size = super::target_size(screen.0, screen.1);
+            Self::for_monitor(super::current_monitor(), super::MAX_WIDTH)
+        }
+
+        pub fn for_monitor(monitor: Monitor, max_w: i32) -> Result<Self, String> {
+            let screen = (monitor.width, monitor.height);
+            let size = super::target_size_max(screen.0, screen.1, max_w);
             unsafe {
                 let screen_dc = GetDC(None);
                 if screen_dc.is_invalid() {
@@ -65,7 +149,7 @@ mod win {
                     .map_err(|e| format!("could not make the picture buffer: {e}"))?;
                 let old = SelectObject(mem_dc, bitmap.into());
                 SetStretchBltMode(mem_dc, COLORONCOLOR);
-                Ok(Self { screen_dc, mem_dc, bitmap, old, bits: bits as *mut u8, screen, size })
+                Ok(Self { screen_dc, mem_dc, bitmap, old, bits: bits as *mut u8, monitor, screen, size })
             }
         }
 
@@ -73,8 +157,8 @@ mod win {
         pub fn grab(&mut self) -> &[u8] {
             unsafe {
                 let (w, h) = self.size;
-                let _ = StretchBlt(self.mem_dc, 0, 0, w, h, Some(self.screen_dc), 0, 0, self.screen.0, self.screen.1,
-                                   SRCCOPY);
+                let _ = StretchBlt(self.mem_dc, 0, 0, w, h, Some(self.screen_dc), self.monitor.left, self.monitor.top,
+                                   self.screen.0, self.screen.1, SRCCOPY);
                 self.draw_pointer();
                 std::slice::from_raw_parts(self.bits, (w * h * 4) as usize)
             }
@@ -99,8 +183,8 @@ mod win {
                 (0, 0)
             };
             let (w, h) = self.size;
-            let x = (ci.ptScreenPos.x - hx) * w / self.screen.0.max(1);
-            let y = (ci.ptScreenPos.y - hy) * h / self.screen.1.max(1);
+            let x = (ci.ptScreenPos.x - self.monitor.left - hx) * w / self.screen.0.max(1);
+            let y = (ci.ptScreenPos.y - self.monitor.top - hy) * h / self.screen.1.max(1);
             let side = (32 * w / self.screen.0.max(1)).max(16);
             let _ = DrawIconEx(self.mem_dc, x, y, icon, side, side, 0, None, DI_NORMAL);
         }
@@ -138,9 +222,18 @@ mod win {
     }
 
     pub fn move_to(x: f64, y: f64) {
-        let ax = (x.clamp(0.0, 1.0) * 65535.0).round() as i32;
-        let ay = (y.clamp(0.0, 1.0) * 65535.0).round() as i32;
-        send(&[mouse(MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE, ax, ay, 0)]);
+        let (ax, ay) = super::absolute_spot(super::current_monitor(), virtual_desktop(), x, y);
+        send(&[mouse(MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK, ax, ay, 0)]);
+    }
+
+    /// Press the keys in order, then let go of them in reverse (a shortcut such as Ctrl+Shift+Esc).
+    pub fn combo(keys: &[(u16, bool)]) {
+        for (vk, ext) in keys {
+            vk_key(*vk, true, *ext);
+        }
+        for (vk, ext) in keys.iter().rev() {
+            vk_key(*vk, false, *ext);
+        }
     }
 
     pub fn button(which: u8, down: bool) {
@@ -183,7 +276,63 @@ mod win {
 }
 
 #[cfg(target_os = "windows")]
-pub use win::{screen_size, Capturer};
+pub use win::{monitors, Capturer};
+
+/// The shortcuts the admin's browser cannot send itself (Windows keeps them for the admin's own PC).
+pub fn shortcut(name: &str) -> Option<&'static [(u16, bool)]> {
+    const WIN: (u16, bool) = (0x5B, true);
+    const CTRL: (u16, bool) = (0xA2, false);
+    const SHIFT: (u16, bool) = (0xA0, false);
+    const ALT: (u16, bool) = (0xA4, false);
+    Some(match name {
+        "win" => &[WIN],
+        "win+d" => &[WIN, (0x44, false)],
+        "win+e" => &[WIN, (0x45, false)],
+        "win+r" => &[WIN, (0x52, false)],
+        "win+i" => &[WIN, (0x49, false)],
+        "alt+tab" => &[ALT, (0x09, false)],
+        "alt+f4" => &[ALT, (0x73, false)],
+        "ctrl+shift+esc" => &[CTRL, SHIFT, (0x1B, false)],
+        "ctrl+esc" => &[CTRL, (0x1B, false)],
+        "printscreen" => &[(0x2C, true)],
+        "ctrl+c" => &[CTRL, (0x43, false)],
+        "ctrl+v" => &[CTRL, (0x56, false)],
+        "ctrl+a" => &[CTRL, (0x41, false)],
+        "ctrl+p" => &[CTRL, (0x50, false)],
+        "f5" => &[(0x74, false)],
+        _ => return None,
+    })
+}
+
+/// Type `text` on the PC as if typed (any language; new lines as Enter). At most 20 000 characters.
+pub fn type_text(text: &str) -> usize {
+    let mut n = 0;
+    for ch in text.chars().filter(|c| *c != '\r').take(20_000) {
+        #[cfg(target_os = "windows")]
+        {
+            if ch == '\n' {
+                win::vk_key(0x0D, true, false);
+                win::vk_key(0x0D, false, false);
+            } else if ch == '\t' {
+                win::vk_key(0x09, true, false);
+                win::vk_key(0x09, false, false);
+            } else {
+                win::unicode_char(ch);
+            }
+        }
+        let _ = ch;
+        n += 1;
+    }
+    n
+}
+
+/// Press one of `shortcut`'s shortcuts. False when the name is not one of them.
+pub fn press_shortcut(name: &str) -> bool {
+    let Some(_keys) = shortcut(name) else { return false };
+    #[cfg(target_os = "windows")]
+    win::combo(_keys);
+    true
+}
 
 /// The Windows virtual-key for a browser `KeyboardEvent.code`, and whether it is an "extended" key.
 pub fn vk_for_code(code: &str) -> Option<(u16, bool)> {
@@ -322,6 +471,32 @@ mod tests {
         assert_eq!(target_size(1366, 768), (1366, 768));
         assert_eq!(target_size(1365, 767), (1364, 766));
         assert_eq!(target_size(3840, 2160), (1600, 900));
+    }
+
+    #[test]
+    fn quality_widths_and_the_pointer_on_a_second_screen() {
+        assert_eq!(target_size_max(1920, 1080, 1280), (1280, 720));
+        assert_eq!(target_size_max(1920, 1080, 4000), (1920, 1080));
+        let main = Monitor { left: 0, top: 0, width: 1920, height: 1080, primary: true };
+        let right = Monitor { left: 1920, top: 0, width: 1280, height: 1024, primary: false };
+        let virt = (0, 0, 3200, 1080);
+        assert_eq!(absolute_spot(main, virt, 0.0, 0.0), (0, 0));
+        // the right screen's middle is past the main screen on the virtual desktop
+        let (ax, ay) = absolute_spot(right, virt, 0.5, 0.5);
+        assert!((ax - ((1920.0 + 639.5) * 65535.0 / 3199.0) as i32).abs() <= 1, "{ax}");
+        assert!(ay > 30000 && ay <= 65535, "{ay}");
+        assert_eq!(absolute_spot(right, virt, 1.0, 1.0).0, 65535);
+        // a screen to the LEFT of the main one (negative coordinates)
+        let left = Monitor { left: -1280, top: 0, width: 1280, height: 1024, primary: false };
+        assert_eq!(absolute_spot(left, (-1280, 0, 3200, 1080), 0.0, 0.0), (0, 0));
+    }
+
+    #[test]
+    fn shortcuts_are_a_fixed_list() {
+        assert_eq!(shortcut("ctrl+shift+esc").map(|k| k.len()), Some(3));
+        assert_eq!(shortcut("win").map(|k| k[0].0), Some(0x5B));
+        assert!(shortcut("ctrl+alt+del").is_none(), "Windows never takes that from a program");
+        assert!(!press_shortcut("format c:"));
     }
 
     #[test]

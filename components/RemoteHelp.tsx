@@ -3,13 +3,15 @@
 /**
  * Remote help, the cashier's side (the Rust side is src-tauri/src/remote.rs).
  *   - an admin asks to connect: a box in front of everything, "Allow" / "Deny", with a countdown (no answer = Deny);
- *   - while connected: a red bar across the top, "<admin> is viewing and controlling this computer", with End.
+ *   - while connected: a red bar across the top, "<admin> is viewing and controlling this computer", with End,
+ *     and Chat: messages from the admin (and "the admin sent you a file") open a small box under the bar.
  * Nothing here talks to the network: Rust does, and tells this screen what is happening.
  */
 import { useEffect, useRef, useState } from 'react';
 
 type Request = { session_id: string; admin_name: string; seconds: number };
 type State = { state: 'idle' | 'connecting' | 'live'; admin_name: string; note?: string };
+type Chat = { from: 'admin' | 'store' | 'system'; text: string; at: number };
 
 const inTauri = () => typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window;
 
@@ -18,8 +20,15 @@ export default function RemoteHelp() {
   const [left, setLeft] = useState(0);
   const [session, setSession] = useState<State>({ state: 'idle', admin_name: '' });
   const [busy, setBusy] = useState(false);
+  const [chat, setChat] = useState<Chat[]>([]);
+  const [chatOpen, setChatOpen] = useState(false);
+  const [unread, setUnread] = useState(0);
+  const [draft, setDraft] = useState('');
   const requestRef = useRef<Request | null>(null);
   requestRef.current = request;
+  const chatOpenRef = useRef(false);
+  chatOpenRef.current = chatOpen;
+  const listRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
     if (!inTauri()) return;
@@ -33,13 +42,24 @@ export default function RemoteHelp() {
       });
       const b = await listen<State>('remote-state', (e) => {
         setSession(e.payload);
-        if (e.payload.state === 'idle') setRequest(null);
+        if (e.payload.state === 'idle') {
+          setRequest(null);
+          setChat([]);
+          setChatOpen(false);
+          setUnread(0);
+        }
+      });
+      const c = await listen<{ from: Chat['from']; text: string }>('remote-chat', (e) => {
+        setChat((list) => [...list.slice(-99), { ...e.payload, at: Date.now() }]);
+        setChatOpen(true);
+        if (!chatOpenRef.current) setUnread((n) => n + 1);
       });
       if (gone) {
         a();
         b();
+        c();
       } else {
-        stop = [a, b];
+        stop = [a, b, c];
       }
     })();
     return () => {
@@ -74,6 +94,24 @@ export default function RemoteHelp() {
     }
   }
 
+  useEffect(() => {
+    if (chatOpen) setUnread(0);
+    listRef.current?.scrollTo({ top: listRef.current.scrollHeight });
+  }, [chat, chatOpen]);
+
+  async function sendChat() {
+    const text = draft.trim();
+    if (!text) return;
+    setDraft('');
+    setChat((list) => [...list.slice(-99), { from: 'store', text, at: Date.now() }]);
+    try {
+      const { invoke } = await import('@tauri-apps/api/core');
+      await invoke('remote_chat', { text });
+    } catch (e) {
+      setChat((list) => [...list, { from: 'system', text: `Not sent: ${e}`, at: Date.now() }]);
+    }
+  }
+
   async function end() {
     try {
       const { invoke } = await import('@tauri-apps/api/core');
@@ -100,6 +138,15 @@ export default function RemoteHelp() {
               ? `${session.admin_name || 'An admin'} is viewing and controlling this computer`
               : `Connecting ${session.admin_name || 'an admin'} to this computer…`}
           </span>
+          {session.state === 'live' && (
+            <button
+              onClick={() => setChatOpen((o) => !o)}
+              style={{ background: 'transparent', color: '#fff', border: '1px solid rgba(255,255,255,.7)', borderRadius: 6,
+                       padding: '3px 12px', fontWeight: 600, cursor: 'pointer' }}
+            >
+              Chat{unread > 0 ? ` (${unread})` : ''}
+            </button>
+          )}
           <button
             onClick={end}
             style={{ background: '#fff', color: '#b91c1c', border: 0, borderRadius: 6, padding: '4px 14px', fontWeight: 700,
@@ -107,6 +154,44 @@ export default function RemoteHelp() {
           >
             End
           </button>
+        </div>
+      )}
+
+      {session.state === 'live' && chatOpen && (
+        <div
+          aria-label="Chat with the admin"
+          style={{
+            position: 'fixed', top: 40, right: 12, width: 320, maxWidth: 'calc(100vw - 24px)', zIndex: 2147483646,
+            background: '#fff', color: '#0f172a', borderRadius: 10, boxShadow: '0 12px 32px rgba(0,0,0,.28)',
+            display: 'flex', flexDirection: 'column', overflow: 'hidden', fontSize: 14,
+          }}
+        >
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', padding: '8px 12px',
+                        background: '#f1f5f9', fontWeight: 700 }}>
+            <span>Chat with {session.admin_name || 'the admin'}</span>
+            <button onClick={() => setChatOpen(false)} aria-label="Close chat"
+                    style={{ border: 0, background: 'transparent', fontSize: 18, cursor: 'pointer', lineHeight: 1 }}>×</button>
+          </div>
+          <div ref={listRef} style={{ maxHeight: 260, minHeight: 80, overflowY: 'auto', padding: 10, display: 'flex',
+                                      flexDirection: 'column', gap: 6 }}>
+            {chat.length === 0 && <div style={{ color: '#64748b', fontSize: 13 }}>No messages yet.</div>}
+            {chat.map((m, i) => (
+              <div key={i} style={{
+                alignSelf: m.from === 'store' ? 'flex-end' : m.from === 'system' ? 'center' : 'flex-start',
+                background: m.from === 'store' ? '#16a34a' : m.from === 'system' ? 'transparent' : '#e2e8f0',
+                color: m.from === 'store' ? '#fff' : m.from === 'system' ? '#64748b' : '#0f172a',
+                fontSize: m.from === 'system' ? 12 : 14, padding: m.from === 'system' ? 0 : '6px 10px', borderRadius: 10,
+                maxWidth: '85%', whiteSpace: 'pre-wrap', wordBreak: 'break-word',
+              }}>{m.text}</div>
+            ))}
+          </div>
+          <form onSubmit={(e) => { e.preventDefault(); sendChat(); }}
+                style={{ display: 'flex', gap: 6, padding: 8, borderTop: '1px solid #e2e8f0' }}>
+            <input value={draft} onChange={(e) => setDraft(e.target.value)} placeholder="Type a reply…"
+                   style={{ flex: 1, padding: '6px 8px', border: '1px solid #cbd5e1', borderRadius: 6 }} />
+            <button type="submit" style={{ padding: '6px 12px', border: 0, borderRadius: 6, background: '#16a34a', color: '#fff',
+                                           fontWeight: 700, cursor: 'pointer' }}>Send</button>
+          </form>
         </div>
       )}
 
