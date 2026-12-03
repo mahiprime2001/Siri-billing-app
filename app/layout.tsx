@@ -73,7 +73,11 @@ export default function RootLayout({
     }
   }, [authChecked, pathname])
 
+  // only changes are logged (not "back" at every start, when it was never lost)
+  const lastLoggedOnline = useRef(true)
   useEffect(() => {
+    if (online === lastLoggedOnline.current) return
+    lastLoggedOnline.current = online
     logEvent(online ? 'info' : 'warn', 'network', online ? 'internet connection is back' : 'internet connection lost (offline mode)')
   }, [online])
 

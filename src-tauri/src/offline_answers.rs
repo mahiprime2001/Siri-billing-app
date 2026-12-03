@@ -53,17 +53,39 @@ pub fn is_online() -> bool {
     ONLINE.load(Ordering::Relaxed)
 }
 
+/// How long the PC was asleep, when the gap since the last check (`before` -> `now`, wall clock) is far longer than
+/// the normal 15 s: None when it was awake.
+pub fn asleep_for(before: std::time::SystemTime, now: std::time::SystemTime) -> Option<Duration> {
+    let gap = now.duration_since(before).ok()?;
+    (gap > Duration::from_secs(60)).then_some(gap)
+}
+
 /// Watch the internet (siri-api's /health) and log when it changes; also a per-minute summary of offline answers.
+/// One missed answer is not "offline" (asked again 3 s later), and after the PC wakes from sleep the network gets
+/// 10 s to come back first: on 2026-12-03 every "no internet" at lunchtime was a PC waking up with Wi-Fi not back yet.
 pub fn start_watch(api_base: &'static str) {
     tauri::async_runtime::spawn(async move {
         let client = reqwest::Client::builder().timeout(Duration::from_secs(4)).build().unwrap_or_default();
+        let check = |client: reqwest::Client| async move {
+            client.get(format!("{api_base}/health")).send().await.map(|r| r.status().is_success()).unwrap_or(false)
+        };
+        let mut last = std::time::SystemTime::now();
         loop {
-            let up = client.get(format!("{api_base}/health")).send().await.map(|r| r.status().is_success()).unwrap_or(false);
+            if let Some(gap) = asleep_for(last, std::time::SystemTime::now()) {
+                store_log::event("info", "power", &format!("this PC was asleep for about {} min", (gap.as_secs() + 30) / 60));
+                tokio::time::sleep(Duration::from_secs(10)).await;
+            }
+            let mut up = check(client.clone()).await;
+            if !up {
+                tokio::time::sleep(Duration::from_secs(3)).await;
+                up = check(client.clone()).await;
+            }
             if ONLINE.swap(up, Ordering::Relaxed) != up {
                 store_log::event(if up { "info" } else { "warn" }, "front",
                                  if up { "internet back: answers come from the backend again" }
                                  else { "no internet: Rust answers login and remembered reads" });
             }
+            last = std::time::SystemTime::now();
             tokio::time::sleep(Duration::from_secs(15)).await;
         }
     });
@@ -607,6 +629,15 @@ mod tests {
 
     async fn body(r: Response) -> Value {
         serde_json::from_slice(&axum::body::to_bytes(r.into_body(), 1 << 20).await.unwrap()).unwrap()
+    }
+
+    #[test]
+    fn a_long_gap_between_checks_means_the_pc_slept() {
+        let t = std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000);
+        assert_eq!(asleep_for(t, t + Duration::from_secs(15)), None);
+        assert_eq!(asleep_for(t, t + Duration::from_secs(59)), None);
+        assert_eq!(asleep_for(t, t + Duration::from_secs(19 * 60)), Some(Duration::from_secs(19 * 60)));
+        assert_eq!(asleep_for(t, t - Duration::from_secs(30)), None, "the clock went back");
     }
 
     fn leak(db: OfflineDb) -> &'static OfflineDb {
