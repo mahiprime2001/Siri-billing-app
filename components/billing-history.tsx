@@ -14,6 +14,7 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@
 import { Eye, Search, Printer, Pencil, History } from "lucide-react"
 import PrintableInvoice from "./printable-invoice"
 import { apiClient } from "@/lib/api-client"
+import { failureReason, logEvent, logEventThrottled } from "@/lib/store-log"
 import { isTauriApp, listPrinters, printHtmlContent } from "@/lib/tauriPrinter"
 import { safePrint } from "@/lib/printUtils"
 import { useToast } from "@/components/ui/use-toast"
@@ -381,13 +382,24 @@ export function BillingHistory({ currentStore, onEditInvoice }: BillingHistoryPr
           { method: "GET" },
         )
         if (!response.ok) {
+          const reason = await failureReason(response)
+          logEventThrottled(`history-list|${reason}`, "warn", "history",
+            `Billing History could not load (page from ${offset}): ${reason}`)
           throw new Error(`HTTP error! status: ${response.status}`)
         }
         const fallback = response.headers.get("X-Bills-Fallback-Used") === "1"
         const rawBills: RawInvoice[] = await response.json()
+        if (fallback && offset === 0) {
+          logEventThrottled("history-list|saved-copy", "info", "history",
+            `Billing History shown from this PC's saved copy (no internet): ${rawBills.length} bills`)
+        }
         return { ok: true, fallback, bills: normalizeBills(rawBills) }
       } catch (error) {
         console.error("❌ Failed to fetch billing history page:", error)
+        if (!(error instanceof Error && error.message.startsWith("HTTP error"))) {
+          logEventThrottled("history-list|no-answer", "warn", "history",
+            `Billing History could not load (page from ${offset}): no answer from the app (${String(error).slice(0, 120)})`)
+        }
         return { ok: false, fallback: false, bills: [] }
       }
     },
@@ -468,6 +480,8 @@ export function BillingHistory({ currentStore, onEditInvoice }: BillingHistoryPr
       const response = await apiClient(`/api/bills/${billId}/items`, { method: "GET" })
       if (!response.ok) {
         console.error(`Failed to fetch bill items for ${billId}:`, response.status)
+        const reason = await failureReason(response)
+        logEventThrottled(`bill-items|${reason}`, "warn", "history", `items of bill ${billId} could not load: ${reason}`, 60 * 1000)
         return []
       }
       const data = await response.json()
@@ -508,6 +522,8 @@ export function BillingHistory({ currentStore, onEditInvoice }: BillingHistoryPr
       })
     } catch (error) {
       console.error("Failed to fetch bill items:", error)
+      logEventThrottled("bill-items|no-answer", "warn", "history",
+        `items of bill ${billId} could not load: no answer from the app (${String(error).slice(0, 120)})`, 60 * 1000)
       return []
     }
   }, [])
@@ -688,6 +704,13 @@ export function BillingHistory({ currentStore, onEditInvoice }: BillingHistoryPr
       fetchBillItems(invoice.id),
       fetchBillReplacements(invoice.id),
     ])
+    if (items.length === 0) {
+      toast({
+        title: "Bill items not available",
+        description: "The items of this bill could not be loaded (no internet?). Please try again when the internet is back.",
+        variant: "destructive",
+      })
+    }
     const enrichedItems = enrichItemsWithReplacementMeta(items, replacements)
     setSelectedInvoice({
       ...invoice,
@@ -711,6 +734,16 @@ export function BillingHistory({ currentStore, onEditInvoice }: BillingHistoryPr
         fetchBillItems(invoice.id),
         fetchBillReplacements(invoice.id),
       ])
+      if (items.length === 0) {
+        // never print a blank bill (Kurnool South 2026-12-05: offline reprints came out empty)
+        logEvent("warn", "print", `reprint of ${invoice.id} stopped: its items could not be loaded (a blank bill was not printed)`)
+        toast({
+          title: "Cannot print this bill now",
+          description: "Its items could not be loaded (no internet?). Please try again when the internet is back.",
+          variant: "destructive",
+        })
+        return
+      }
       const enrichedItems = enrichItemsWithReplacementMeta(items, replacements)
       const printable = {
         ...invoice,

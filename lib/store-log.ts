@@ -22,6 +22,41 @@ export function logEvent(level: Level, category: string, message: string): void 
   invoke("write_store_log", { level, category, message }).catch(() => {})
 }
 
+const lastLogged = new Map<string, number>()
+
+/**
+ * logEvent, but the same `key` at most once per `everyMs` (default 5 min), with how many were skipped meanwhile.
+ * For problems a screen may hit again and again (a history page retrying every 30 s with no internet).
+ */
+export function logEventThrottled(key: string, level: Level, category: string, message: string, everyMs = 5 * 60 * 1000): void {
+  const now = Date.now()
+  const last = lastLogged.get(key)
+  const skippedKey = `${key}#skipped`
+  if (last !== undefined && now - last < everyMs) {
+    lastLogged.set(skippedKey, (lastLogged.get(skippedKey) || 0) + 1)
+    return
+  }
+  const skipped = lastLogged.get(skippedKey) || 0
+  lastLogged.set(key, now)
+  lastLogged.set(skippedKey, 0)
+  logEvent(level, category, skipped > 0 ? `${message} (and ${skipped} more like it)` : message)
+}
+
+/** Why a request failed, in a few words for the log: offline / server error / login / HTTP code. */
+export async function failureReason(response: Response): Promise<string> {
+  let code = ""
+  try {
+    const body = await response.clone().json()
+    code = String(body?.code || body?.error || "")
+  } catch {
+    // not JSON
+  }
+  if (code === "offline" || response.status === 503) return `no internet or server busy (HTTP ${response.status}${code ? `, ${code}` : ""})`
+  if (response.status === 401) return "login expired (HTTP 401)"
+  if (response.status >= 500) return `server error (HTTP ${response.status}${code ? `, ${code}` : ""})`
+  return `HTTP ${response.status}${code ? ` (${code})` : ""}`
+}
+
 /**
  * Shadow mode for the Rust offline database: tells Rust which barcode was scanned and which
  * product the current (Flask) lookup found, so Rust can look it up too and log whether they

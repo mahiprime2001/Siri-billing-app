@@ -709,6 +709,7 @@ pub async fn forward(req: Request) -> Response {
         return json_response(404, json!({"message": "Not found"}));
     };
     if !ctx.online {
+        crate::offline_answers::note_needs_internet(method.as_str(), &path, "offline");
         return offline_answer();
     }
     let has_body = matches!(method, Method::POST | Method::PUT | Method::PATCH | Method::DELETE);
@@ -810,11 +811,17 @@ pub async fn forward(req: Request) -> Response {
             match special {
                 // it never left this PC: the offline path takes it (a bill is numbered and queued here)
                 Special::Bill | Special::Queueable(_) => unsure(db, &s, &special, &target, &request_id, &body, &format!("not sent: {e}")).await,
-                _ => offline_answer(),
+                _ => {
+                    crate::offline_answers::note_needs_internet(method.as_str(), &path, "not sent");
+                    offline_answer()
+                }
             }
         }
         Outcome::Unsure(e) if has_body => unsure(db, &s, &special, &target, &request_id, &body, &e).await,
-        Outcome::Unsure(_) => offline_answer(),
+        Outcome::Unsure(_) => {
+            crate::offline_answers::note_needs_internet(method.as_str(), &path, "no answer");
+            offline_answer()
+        }
     }
 }
 

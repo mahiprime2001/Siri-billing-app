@@ -31,6 +31,35 @@ static PYTHON_DIR: OnceLock<std::path::PathBuf> = OnceLock::new();
 static OFFLINE_BILLS: AtomicU64 = AtomicU64::new(0);
 static REPLAYED: AtomicU64 = AtomicU64::new(0);
 static OFFLINE_LOGINS: AtomicU64 = AtomicU64::new(0);
+/// "needs internet" answers since the last summary: "GET /api/bills/*/items (offline)" -> count.
+static NEEDS_INTERNET: std::sync::Mutex<Vec<(String, u64)>> = std::sync::Mutex::new(Vec::new());
+
+/// The screen got "needs internet" (direct mode): counted per screen route, written in the per-minute summary, so a
+/// store's log shows what did not work offline (2026-12-05: Kurnool South's empty history left no trace).
+pub fn note_needs_internet(method: &str, path: &str, why: &str) {
+    let key = format!("{method} {} ({why})", route_shape(path));
+    if let Ok(mut v) = NEEDS_INTERNET.lock() {
+        if let Some(i) = v.iter().position(|(k, _)| *k == key) {
+            v[i].1 += 1;
+        } else if v.len() < 50 {
+            v.push((key, 1));
+        }
+    }
+}
+
+/// A route with its ids replaced by * (bill numbers, uuids, numbers), so counts group by screen.
+pub fn route_shape(path: &str) -> String {
+    path.split('/').map(|seg| {
+        let digits = seg.bytes().filter(u8::is_ascii_digit).count();
+        if digits >= 3 || (seg.len() >= 16 && seg.contains('-')) { "*" } else { seg }
+    }).collect::<Vec<_>>().join("/")
+}
+
+/// Takes the counts noted since the last call: "GET /api/bills=3 (offline), ..." (None when there were none).
+fn take_needs_internet() -> Option<String> {
+    let taken = NEEDS_INTERNET.lock().map(|mut v| std::mem::take(&mut *v)).unwrap_or_default();
+    (!taken.is_empty()).then(|| taken.iter().map(|(k, n)| format!("{k} x{n}")).collect::<Vec<_>>().join(", "))
+}
 
 const MAX_REMEMBERED: usize = 32 * 1024 * 1024;
 
@@ -99,6 +128,9 @@ pub fn start_watch(api_base: &'static str) {
                 let (waiting, attention) = shadow::database().map(crate::offline_bills::counts).unwrap_or((0, 0));
                 store_log::event("info", "front", &format!(
                     "offline answers by Rust: reads={r} logins={l} bills={b} (waiting to send={waiting} need a person={attention})"));
+            }
+            if let Some(needs) = take_needs_internet() {
+                store_log::event("warn", "front", &format!("answered \"needs internet\": {needs}"));
             }
         }
     });
@@ -673,6 +705,21 @@ mod tests {
 
     async fn body(r: Response) -> Value {
         serde_json::from_slice(&axum::body::to_bytes(r.into_body(), 1 << 20).await.unwrap()).unwrap()
+    }
+
+    #[test]
+    fn needs_internet_answers_are_counted_per_screen() {
+        assert_eq!(route_shape("/api/bills/INV-KNLS-051220260001/items"), "/api/bills/*/items");
+        assert_eq!(route_shape("/api/stores/18ad5f88-419e-42ce-bbe1-220aea9dd292/billing-status"), "/api/stores/*/billing-status");
+        assert_eq!(route_shape("/api/bills/stats"), "/api/bills/stats");
+        let _ = take_needs_internet();
+        note_needs_internet("GET", "/api/bills/INV-A-0001/items", "offline");
+        note_needs_internet("GET", "/api/bills/INV-A-0002/items", "offline");
+        note_needs_internet("GET", "/api/bills", "offline");
+        let line = take_needs_internet().unwrap();
+        assert!(line.contains("GET /api/bills/*/items (offline) x2") && line.contains("GET /api/bills (offline) x1"), "{line}");
+        // (other tests running at the same time may add their own lines, so "cleared" is checked loosely)
+        assert!(!take_needs_internet().unwrap_or_default().contains("INV-A"), "ids never appear, only shapes");
     }
 
     #[test]
