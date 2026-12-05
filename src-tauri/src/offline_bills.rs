@@ -228,6 +228,14 @@ pub(crate) fn replay_pass(python_dir: &Path, user_id: &str, store_id: &str) -> O
 /// One bill made offline, in the shape the history screen gets from the backend (bill row + customer + store),
 /// marked `offline_queued` and never editable while it waits.
 fn history_row(db: &OfflineDb, bill_id: &str, store_id: &str, payload: &Value, status: &str, created_at: &str) -> Value {
+    let mut row = bill_row(db, bill_id, store_id, payload, created_at);
+    row["offline_queued"] = json!(true);
+    row["offline_status"] = json!(status);
+    row
+}
+
+/// A bill made on this PC (from what was sent), in the history screen's shape; never editable from this copy.
+fn bill_row(db: &OfflineDb, bill_id: &str, store_id: &str, payload: &Value, created_at: &str) -> Value {
     let store = db.records("Stores").ok().unwrap_or_default().into_iter()
         .find(|s| s.get("id").and_then(Value::as_str) == Some(store_id)).unwrap_or(Value::Null);
     let p = |k: &str| payload.get(k).cloned().unwrap_or(Value::Null);
@@ -244,7 +252,7 @@ fn history_row(db: &OfflineDb, bill_id: &str, store_id: &str, payload: &Value, s
         "stores": {"name": store.get("name").cloned().unwrap_or(Value::Null),
                    "address": store.get("address").cloned().unwrap_or(Value::Null),
                    "phone": store.get("phone").cloned().unwrap_or(Value::Null)},
-        "offline_queued": true, "offline_status": status,
+        "offline_queued": false,
         "can_edit": false, "can_cancel": false, "edit_expires_at": Value::Null, "seconds_remaining": 0,
     })
 }
@@ -292,6 +300,85 @@ pub fn offline_bill_part(db: &OfflineDb, bill_id: &str, part: &str) -> Option<Va
     let (_, store_id, payload, status, created_at) = unsent(db).into_iter().find(|(b, ..)| b == bill_id)?;
     match part {
         "" => Some(history_row(db, bill_id, &store_id, &payload, &status, &created_at)),
+        _ => payload_part(db, bill_id, &payload, part),
+    }
+}
+
+/// For a bill made on this PC (online, or offline and sent since): its record, lines, or an empty events list,
+/// from what was sent. Used only when siri-api cannot answer and nothing better is remembered.
+pub fn made_bill_part(db: &OfflineDb, bill_id: &str, part: &str) -> Option<Value> {
+    let (_, store_id, payload, created_at) = made_here(db).into_iter().find(|(b, ..)| b == bill_id)?;
+    match part {
+        "" => Some(bill_row(db, bill_id, &store_id, &payload, &created_at)),
+        _ => payload_part(db, bill_id, &payload, part),
+    }
+}
+
+/// A bill siri-api made on this PC: what was sent is kept (7 days) for offline history and reprint.
+pub fn remember_made_bill(db: &OfflineDb, bill_id: &str, store_id: &str, payload: &Value) {
+    if bill_id.trim().is_empty() || store_id.trim().is_empty() {
+        return;
+    }
+    let mut kept = payload.clone();
+    if let Some(o) = kept.as_object_mut() {
+        o.retain(|k, _| !k.starts_with('_'));                  // request ids, approvals: not needed to show it
+    }
+    let _ = db.with_conn(|c| {
+        c.execute("INSERT OR REPLACE INTO made_bills (bill_id, store_id, payload, created_at) VALUES (?1, ?2, ?3, ?4)",
+                  params![bill_id, store_id, kept.to_string(), Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string()])?;
+        c.execute("DELETE FROM made_bills WHERE created_at < ?1",
+                  params![(Utc::now() - chrono::Duration::days(7)).format("%Y-%m-%dT%H:%M:%SZ").to_string()])?;
+        // bill lines remembered from the screens (offline_answers): same 7 days
+        c.execute("DELETE FROM answers WHERE key LIKE 'bills|GET /api/bills/%' AND saved_at < datetime('now', '-7 days')", [])
+    });
+}
+
+/// Bills made on this PC that siri-api has: made online (made_bills) or made offline and sent. Newest first.
+fn made_here(db: &OfflineDb) -> Vec<(String, String, Value, String)> {
+    db.with_conn(|c| {
+        let mut stmt = c.prepare(
+            "SELECT bill_id, store_id, payload, created_at FROM made_bills
+             UNION ALL
+             SELECT bill_id, store_id, payload, replace(created_at, ' ', 'T') || 'Z' FROM offline_bills
+             WHERE status = 'sent' AND bill_id NOT IN (SELECT bill_id FROM made_bills)
+             ORDER BY 4 DESC, 1 DESC")?;
+        let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?,
+                                              r.get::<_, String>(3)?)))?;
+        Ok(rows.flatten().map(|(b, s, p, at)| (b, s, serde_json::from_str(&p).unwrap_or(Value::Null), at)).collect())
+    }).unwrap_or_default()
+}
+
+/// Billing History when siri-api cannot answer (no internet): the same page as last shown online, and on the first
+/// page every bill made on this PC that is not in it yet (made after it was shown). Unsent offline bills are put in
+/// front afterwards by `merge_into_history`.
+pub fn fallback_history(db: &OfflineDb, remembered: Option<&[u8]>, store_id: Option<&str>, first_page: bool,
+                        start: Option<&str>, end: Option<&str>) -> Vec<u8> {
+    let mut list: Vec<Value> = remembered.and_then(|b| serde_json::from_slice::<Value>(b).ok())
+        .and_then(|v| v.as_array().cloned()).unwrap_or_default();
+    if first_page {
+        let have: std::collections::HashSet<String> =
+            list.iter().filter_map(|b| b.get("id").and_then(Value::as_str).map(str::to_string)).collect();
+        let mut add = Vec::new();
+        for (bill_id, sid, payload, created_at) in made_here(db) {
+            if have.contains(&bill_id) || store_id.map(|s| s != sid).unwrap_or(false) {
+                continue;
+            }
+            let row = bill_row(db, &bill_id, &sid, &payload, &created_at);
+            let when = row["created_at"].as_str().unwrap_or("").to_string();
+            if start.map(|s| when.as_str() < s).unwrap_or(false) || end.map(|e| when.as_str() > e).unwrap_or(false) {
+                continue;
+            }
+            add.push(row);
+        }
+        add.extend(list.drain(..));
+        list = add;
+    }
+    serde_json::to_vec(&list).unwrap_or_else(|_| b"[]".to_vec())
+}
+
+/// The lines (or events / replacements: empty) of a bill, from what was sent for it.
+fn payload_part(db: &OfflineDb, bill_id: &str, payload: &Value, part: &str) -> Option<Value> {
+    match part {
         "items" => {
             let products = db.records("Products").ok().unwrap_or_default();
             let items = payload.get("items").and_then(Value::as_array).cloned().unwrap_or_default();

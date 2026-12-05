@@ -860,6 +860,7 @@ fn give_back(user_id: &str, approval: Option<Approval>) {
 fn bill_created(db: &OfflineDb, sent: &Value, answer: &Value, s: &Session) -> Value {
     let bill_id = answer.get("bill_id").or_else(|| answer.pointer("/bill/id")).and_then(Value::as_str).unwrap_or("").to_string();
     crate::offline_bills::remember_bill(db, &bill_id);
+    crate::offline_bills::remember_made_bill(db, &bill_id, sent.get("store_id").and_then(Value::as_str).unwrap_or(""), sent);
     announce_stock(sent.get("store_id").and_then(Value::as_str).unwrap_or(""), product_ids(sent));
     store_log::event("info", "direct", &format!("bill {bill_id} made through siri-api by {}", s.user_id));
     let mut out = json!({

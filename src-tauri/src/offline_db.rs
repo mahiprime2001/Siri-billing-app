@@ -16,7 +16,7 @@ use std::time::SystemTime;
 use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::Value;
 
-const SCHEMA_VERSION: i64 = 6;
+const SCHEMA_VERSION: i64 = 7;
 
 pub struct OfflineDb {
     conn: Mutex<Connection>,
@@ -219,6 +219,19 @@ impl OfflineDb {
                      last_seen   TEXT NOT NULL
                  );
                  CREATE INDEX IF NOT EXISTS idx_sessions_user ON sessions(user_id);",
+            )?;
+        }
+        if version < 7 {
+            // Bills siri-api made on this PC, with what was sent (their lines): with no internet, Billing History
+            // and reprint still have them (Kurnool South 2026-12-05: offline, history said "no invoices" and a
+            // reprint was blank, because the copied Bills rows have no lines). Kept 7 days.
+            conn.execute_batch(
+                "CREATE TABLE IF NOT EXISTS made_bills (
+                     bill_id     TEXT PRIMARY KEY,
+                     store_id    TEXT NOT NULL,
+                     payload     TEXT NOT NULL,
+                     created_at  TEXT NOT NULL
+                 );",
             )?;
         }
         conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;

@@ -326,31 +326,75 @@ pub async fn handle_with(req: Request, up: impl Into<Upstream>, db: Option<&'sta
         }
     }
 
-    // ---- bill history, details and reprint for bills made offline that siri-api does not have yet
+    // ---- bill history, details and reprint. Unsent offline bills come from Rust. Online, each good answer is
+    // remembered; when siri-api cannot answer (no internet), the remembered answer, then the bills made on this PC,
+    // answer instead (Kurnool South 2026-12-05, direct mode offline: history said "no invoices", reprints were blank).
     if method == Method::GET && (path == "/api/bills" || path.starts_with("/api/bills/")) {
         if let Some(db) = db {
             if path == "/api/bills" {
-                let answer = forward(req, up).await;
-                if answer.status() != StatusCode::OK {
-                    return answer;
-                }
-                let (parts, body) = answer.into_parts();
-                let bytes = axum::body::to_bytes(body, MAX_REMEMBERED).await.unwrap_or_default();
                 let query = path_and_query.split_once('?').map(|(_, q)| q.to_string()).unwrap_or_default();
                 let arg = |name: &str| query.split('&').find_map(|kv| {
                     let (k, v) = kv.split_once('=')?;
                     (k == name).then(|| urlencoding::decode(v).map(|s| s.into_owned()).unwrap_or_default())
                 });
                 let (start, end) = (arg("start_date"), arg("end_date"));
-                let merged = crate::offline_bills::merge_into_history(db, &bytes, start.as_deref(), end.as_deref());
-                let mut r = Response::from_parts(parts, Body::from(merged));
-                r.headers_mut().remove("content-length");
+                let answer_key = format!("bills|GET {path_and_query}");
+                let answer = forward(req, up).await;
+                if answer.status() == StatusCode::OK {
+                    let (parts, body) = answer.into_parts();
+                    let bytes = axum::body::to_bytes(body, MAX_REMEMBERED).await.unwrap_or_default();
+                    if online && serde_json::from_slice::<Value>(&bytes).map(|v| v.is_array()).unwrap_or(false) {
+                        let _ = db.save_answer(&answer_key, 200, "application/json", &bytes);
+                    }
+                    let merged = crate::offline_bills::merge_into_history(db, &bytes, start.as_deref(), end.as_deref());
+                    let mut r = Response::from_parts(parts, Body::from(merged));
+                    r.headers_mut().remove("content-length");
+                    return r;
+                }
+                if !answer.status().is_server_error() {
+                    return answer;
+                }
+                let remembered = db.get_answer(&answer_key).map(|(_, _, body, _)| body);
+                let first_page = arg("offset").map(|o| o.is_empty() || o == "0").unwrap_or(true);
+                let store = arg("store_id").or_else(|| arg("storeId")).filter(|s| !s.is_empty());
+                let list = crate::offline_bills::fallback_history(db, remembered.as_deref(), store.as_deref(),
+                                                                  first_page, start.as_deref(), end.as_deref());
+                let merged = crate::offline_bills::merge_into_history(db, &list, start.as_deref(), end.as_deref());
+                REPLAYED.fetch_add(1, Ordering::Relaxed);
+                let mut r = Response::new(Body::from(merged));
+                r.headers_mut().insert("content-type", HeaderValue::from_static("application/json"));
+                r.headers_mut().insert("x-bills-fallback-used", HeaderValue::from_static("1"));
                 return r;
             }
             let rest = &path["/api/bills/".len()..];
             let (bill_id, part) = rest.split_once('/').unwrap_or((rest, ""));
             if let Some(answer) = crate::offline_bills::offline_bill_part(db, bill_id, part) {
                 return json_response(StatusCode::OK, answer);
+            }
+            if matches!(part, "" | "items" | "replacements") {
+                let answer_key = format!("bills|GET {path}");
+                let answer = forward(req, up).await;
+                if answer.status() == StatusCode::OK {
+                    if !online {
+                        return answer;
+                    }
+                    let (parts, body) = answer.into_parts();
+                    let bytes = axum::body::to_bytes(body, MAX_REMEMBERED).await.unwrap_or_default();
+                    let _ = db.save_answer(&answer_key, 200, "application/json", &bytes);
+                    let mut r = Response::from_parts(parts, Body::from(bytes));
+                    r.headers_mut().remove("content-length");
+                    return r;
+                }
+                if answer.status().is_server_error() {
+                    if let Some(r) = remembered_read(Some(db), &path, &answer_key) {
+                        return r;
+                    }
+                    if let Some(made) = crate::offline_bills::made_bill_part(db, bill_id, part) {
+                        REPLAYED.fetch_add(1, Ordering::Relaxed);
+                        return json_response(StatusCode::OK, made);
+                    }
+                }
+                return answer;
             }
         }
     }
@@ -758,6 +802,81 @@ mod tests {
         assert_eq!(list["path"], "/api/store-damage-returns");
         let merged = crate::offline_actions::merge_damage_list(db, "u1", b"[]", None);
         assert_eq!(serde_json::from_slice::<Value>(&merged).unwrap()[0]["id"], row_id.as_str());
+    }
+
+    /// siri-api's bill routes, with a switch for "no internet" (503 like direct mode's offline answer).
+    async fn fake_bills(down: Arc<std::sync::atomic::AtomicBool>) -> u16 {
+        let app = Router::new().fallback(move |req: Request| {
+            let down = down.clone();
+            async move {
+                if down.load(Ordering::Relaxed) {
+                    return json_response(StatusCode::SERVICE_UNAVAILABLE, json!({"code": "offline"}));
+                }
+                let path = req.uri().path().to_string();
+                match path.as_str() {
+                    "/api/bills" => json_response(StatusCode::OK, json!([
+                        {"id": "INV-S-0002", "storeid": "s1", "total": 500, "created_at": "2026-12-05T06:00:00Z"},
+                        {"id": "INV-S-0001", "storeid": "s1", "total": 300, "created_at": "2026-12-05T05:00:00Z"}])),
+                    "/api/bills/INV-S-0002/items" => json_response(StatusCode::OK, json!([
+                        {"id": 1, "billid": "INV-S-0002", "quantity": 5, "products": {"name": "Chain"}}])),
+                    _ => json_response(StatusCode::NOT_FOUND, json!({})),
+                }
+            }
+        });
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = l.local_addr().unwrap().port();
+        tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
+        port
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn with_no_internet_history_and_reprint_come_from_what_this_pc_saw_and_made() {
+        let down = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let port = fake_bills(down.clone()).await;
+        let db = leak(OfflineDb::open_in_memory().unwrap());
+        db.upsert_records("Stores", &[json!({"id": "s1", "storecode": "knls", "name": "Kurnool South"})], "t").unwrap();
+        db.upsert_records("Products", &[json!({"id": "p1", "name": "Ring", "barcode": "8901"})], "t").unwrap();
+        let py = std::path::Path::new(".");
+        let list = "/api/bills?store_id=s1&limit=50&offset=0";
+
+        // online: the history and one bill's lines are shown (and remembered)
+        let online = handle_with(get(list, "u1"), port, Some(db), true, "", py).await;
+        assert_eq!(body(online).await.as_array().unwrap().len(), 2);
+        handle_with(get("/api/bills/INV-S-0002/items", "u1"), port, Some(db), true, "", py).await;
+        // a bill made on this PC after the history was last shown
+        crate::offline_bills::remember_made_bill(db, "INV-S-0003", "s1", &json!({"store_id": "s1", "_client_request_id": "r3",
+            "items": [{"product_id": "p1", "quantity": 2, "unit_price": 100, "item_total": 200}], "total_amount": 200,
+            "customer_name": "Ravi"}));
+        crate::offline_bills::remember_made_bill(db, "INV-X-0001", "other-store", &json!({"store_id": "other-store",
+            "items": [{"product_id": "p1", "quantity": 1}]}));
+
+        // the internet goes: the history is NOT empty
+        down.store(true, Ordering::Relaxed);
+        let r = handle_with(get(list, "u1"), port, Some(db), false, "", py).await;
+        assert_eq!(r.status(), StatusCode::OK);
+        assert_eq!(r.headers().get("x-bills-fallback-used").unwrap(), "1", "the screen says it is a saved copy");
+        let shown = body(r).await;
+        let ids: Vec<&str> = shown.as_array().unwrap().iter().map(|b| b["id"].as_str().unwrap()).collect();
+        assert_eq!(ids, ["INV-S-0003", "INV-S-0002", "INV-S-0001"], "made here first, other stores' bills never");
+        assert_eq!((shown[0]["customers"]["name"].clone(), shown[0]["stores"]["name"].clone()), (json!("Ravi"), json!("Kurnool South")));
+        // the next page has nothing more (no doubles)
+        let next = body(handle_with(get("/api/bills?store_id=s1&limit=50&offset=50", "u1"), port, Some(db), false, "", py).await).await;
+        assert_eq!(next, json!([]));
+
+        // reprint: lines seen online are replayed; a bill made here is printed from what was sent
+        let seen = body(handle_with(get("/api/bills/INV-S-0002/items", "u1"), port, Some(db), false, "", py).await).await;
+        assert_eq!((seen[0]["quantity"].clone(), seen[0]["products"]["name"].clone()), (json!(5), json!("Chain")));
+        let made = body(handle_with(get("/api/bills/INV-S-0003/items", "u1"), port, Some(db), false, "", py).await).await;
+        assert_eq!((made[0]["quantity"].clone(), made[0]["products"]["name"].clone()), (json!(2), json!("Ring")));
+        let none = body(handle_with(get("/api/bills/INV-S-0003/replacements", "u1"), port, Some(db), false, "", py).await).await;
+        assert_eq!(none, json!([]));
+        // a bill this PC never saw: still "needs internet", not a fake answer
+        let unknown = handle_with(get("/api/bills/INV-S-0001/items", "u1"), port, Some(db), false, "", py).await;
+        assert_eq!(unknown.status(), StatusCode::SERVICE_UNAVAILABLE);
+
+        // a sent request id never shows on a printed copy
+        let kept: String = db.with_conn(|c| c.query_row("SELECT payload FROM made_bills WHERE bill_id = 'INV-S-0003'", [], |r| r.get(0))).unwrap();
+        assert!(!kept.contains("_client_request_id"));
     }
 
     fn post_bill(who: &str, req_id: &str, qty: i64) -> Request {
