@@ -431,6 +431,9 @@ pub fn counts(db: &OfflineDb) -> (i64, i64) {
     }).unwrap_or((0, 0))
 }
 
+/// How long the background senders (bills, offline actions) wait to connect to siri-api.
+pub const SENDER_CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
+
 /// Send queued bills (oldest first). Returns (bill number, outcome) for the log and the tests.
 pub fn replay_once(db: &OfflineDb, python_dir: &Path, api_base: &str) -> Vec<(String, String)> {
     let queued: Vec<(String, String, String, String, String)> = db.with_conn(|c| {
@@ -443,8 +446,10 @@ pub fn replay_once(db: &OfflineDb, python_dir: &Path, api_base: &str) -> Vec<(St
     if queued.is_empty() {
         return Vec::new();
     }
-    let Ok(client) = reqwest::blocking::Client::builder().connect_timeout(Duration::from_secs(5))
-        .timeout(Duration::from_secs(60)).build() else { return Vec::new() };
+    // Background thread, nobody waits on it: give weak shop lines time to connect
+    // (Kurnool South 6 Dec: logs went up, but every 5 s bill connect timed out for hours).
+    let Ok(client) = reqwest::blocking::Client::builder().connect_timeout(SENDER_CONNECT_TIMEOUT)
+        .timeout(Duration::from_secs(90)).build() else { return Vec::new() };
     let mut outcomes = Vec::new();
     for (queue_id, bill_id, user_id, store_id, payload) in queued {
         let Some(pass) = replay_pass(python_dir, &user_id, &store_id) else {

@@ -664,8 +664,8 @@ pub fn replay_once(db: &OfflineDb, python_dir: &Path, api_base: &str) -> Vec<(St
     if queued.is_empty() {
         return Vec::new();
     }
-    let Ok(client) = reqwest::blocking::Client::builder().connect_timeout(Duration::from_secs(5))
-        .timeout(Duration::from_secs(60)).build() else { return Vec::new() };
+    let Ok(client) = reqwest::blocking::Client::builder().connect_timeout(crate::offline_bills::SENDER_CONNECT_TIMEOUT)
+        .timeout(Duration::from_secs(90)).build() else { return Vec::new() };
     let mut outcomes = Vec::new();
     for (queue_id, kind, request_id, user_id, store_id, target, body) in queued {
         let set = |status: &str, error: Option<String>| {
