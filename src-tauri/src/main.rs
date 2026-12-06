@@ -202,8 +202,62 @@ async fn prepare_update_install(version: String) -> Result<(), String> {
 // any dialog or require extra tools.
 // ============================================================================
 
+/// The words a print would put on paper: the HTML minus <style>/<script> blocks and tags.
+fn print_visible_text(html: &str) -> String {
+    let mut out = String::new();
+    let lower = html.to_ascii_lowercase();
+    let mut i = 0;
+    while i < html.len() {
+        let rest = &lower[i..];
+        if rest.starts_with("<style") || rest.starts_with("<script") {
+            let close = if rest.starts_with("<style") { "</style>" } else { "</script>" };
+            i += rest.find(close).map(|p| p + close.len()).unwrap_or(rest.len());
+        } else if rest.starts_with('<') {
+            i += rest.find('>').map(|p| p + 1).unwrap_or(rest.len());
+            out.push(' ');
+        } else {
+            let end = rest.find('<').unwrap_or(rest.len());
+            out.push_str(&html[i..i + end]);
+            i += end;
+        }
+    }
+    out.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// One store-log line per print, so "the print came out blank" can be told apart:
+/// little or no text sent = our side; text sent and Windows said printed = printer / paper side.
+fn print_log_line(html: &str, printer_name: &str, copies: u32, paper_size: Option<&str>, result: &Result<String, String>) -> (&'static str, String) {
+    let text = print_visible_text(html);
+    let bill = text.split_whitespace().find(|w| w.starts_with("INV-")).unwrap_or("-");
+    let words = text.split_whitespace().count();
+    let printer = if printer_name.is_empty() { "system default" } else { printer_name };
+    let what = format!(
+        "bill={} printer='{}' paper={} copies={} html={}B text={} words{}",
+        bill, printer, paper_size.unwrap_or("Thermal 80mm"), copies, html.len(), words,
+        if words < 15 { " (LOOKS EMPTY)" } else { "" },
+    );
+    match result {
+        Ok(done) => (if words < 15 { "warn" } else { "info" }, format!("print sent: {} -> {}", what, done)),
+        Err(e) => ("warn", format!("print FAILED: {} -> {}", what, e)),
+    }
+}
+
 #[tauri::command]
 async fn print_html_native(
+    app_handle: tauri::AppHandle,
+    html: String,
+    printer_name: String,
+    copies: u32,
+    paper_size: Option<String>,
+) -> Result<String, String> {
+    let (html_for_log, printer_for_log, paper_for_log) = (html.clone(), printer_name.clone(), paper_size.clone());
+    let result = print_html_native_inner(app_handle, html, printer_name, copies, paper_size).await;
+    let (level, line) = print_log_line(&html_for_log, &printer_for_log, copies, paper_for_log.as_deref(), &result);
+    crate::store_log::event(level, "print", &line);
+    result
+}
+
+async fn print_html_native_inner(
     app_handle: tauri::AppHandle,
     html: String,
     printer_name: String,
@@ -902,6 +956,29 @@ mod key_tests {
         assert_eq!(a.len(), 64);
         assert!(a.chars().all(|c| c.is_ascii_hexdigit()));
         assert_ne!(a, b);
+    }
+}
+
+#[cfg(test)]
+mod print_log_tests {
+    #[test]
+    fn a_print_log_line_tells_a_full_bill_from_an_empty_one() {
+        let full = r#"<html><head><style>.x{color:red}</style></head><body><h1>Siri Arts</h1>
+            <p>Invoice INV-KNLS-061220260004</p><table><tr><td>Bangle</td><td>Qty 1</td><td>450.00</td></tr>
+            <tr><td>Chain</td><td>Qty 2</td><td>900.00</td></tr></table><p>Total 1350.00 Thank you visit again</p></body></html>"#;
+        let (level, line) = super::print_log_line(full, "", 2, Some("Thermal 80mm"), &Ok("Printed 2 copies to 'POS-80'".into()));
+        assert_eq!(level, "info");
+        assert!(line.contains("bill=INV-KNLS-061220260004") && line.contains("printer='system default'"), "{line}");
+        assert!(!line.contains("LOOKS EMPTY") && !line.contains("color"), "{line}");
+
+        let empty = "<html><head><style>body{margin:0}</style></head><body><div></div></body></html>";
+        let (level, line) = super::print_log_line(empty, "POS-80", 1, None, &Ok("Printed 1 copy to 'POS-80'".into()));
+        assert_eq!(level, "warn");
+        assert!(line.contains("text=0 words (LOOKS EMPTY)"), "{line}");
+
+        let (level, line) = super::print_log_line(full, "POS-80", 2, None, &Err("Printer unavailable: 'POS-80'".into()));
+        assert_eq!(level, "warn");
+        assert!(line.starts_with("print FAILED") && line.contains("Printer unavailable"), "{line}");
     }
 }
 
