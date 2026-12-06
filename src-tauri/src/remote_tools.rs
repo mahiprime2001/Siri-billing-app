@@ -60,6 +60,10 @@ static RECEIVED: Mutex<Vec<(String, PathBuf)>> = Mutex::new(Vec::new());
 static CHANNEL: Mutex<Option<Arc<RTCDataChannel>>> = Mutex::new(None);
 
 fn app_emit(event: &str, payload: Value) {
+    if event == "remote-chat" {
+        let s = |k: &str| payload.get(k).and_then(Value::as_str).unwrap_or("").to_string();
+        crate::remote_window::on_chat(&s("from"), &s("text"));
+    }
     if let Some(app) = crate::remote::app() {
         let _ = app.emit(event, payload);
     }
@@ -96,7 +100,7 @@ pub fn hello() -> Value {
            "version": store_log::device_and_version().map(|d| d.1).unwrap_or_default()})
 }
 
-/// The cashier's chat reply (the red bar calls this).
+/// The cashier's chat reply (the remote-help window calls this).
 #[tauri::command]
 pub async fn remote_chat(text: String) -> Result<(), String> {
     let text: String = text.trim().chars().take(2000).collect();
@@ -107,6 +111,7 @@ pub async fn remote_chat(text: String) -> Result<(), String> {
         return Err("No remote session".into());
     }
     reply(json!({"t": "chat", "from": "store", "text": text})).await;
+    crate::remote_window::on_chat("store", &text);
     Ok(())
 }
 

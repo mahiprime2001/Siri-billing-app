@@ -32,7 +32,7 @@ commands.allow = ["prepare_update_install"]
 [[permission]]
 identifier = "allow-remote-help"
 description = "Allows answering a remote-help request and ending a remote-help session"
-commands.allow = ["remote_respond", "remote_end", "remote_chat"]
+commands.allow = ["remote_respond", "remote_end", "remote_chat", "remote_window_state", "remote_window_close"]
 
 # The update window before the billing screen (startup_update.rs, public/startup.html).
 [[permission]]

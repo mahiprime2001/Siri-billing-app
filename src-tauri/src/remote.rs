@@ -2,12 +2,14 @@
 //!
 //! siri-api is the manager (remote_hub.py there): this PC says hello and checks its inbox every few seconds while a
 //! cashier is logged in. When an admin asks to connect:
-//!   1. the screen shows "<admin> wants to see and control this computer: Allow / Deny" (event `remote-request`);
+//!   1. the cashier sees "<admin> wants to see and control this computer: Allow / Deny" (event `remote-request`);
 //!      nobody answering in time counts as Deny;
 //!   2. on Allow this PC makes a WebRTC connection straight to the admin's browser: the screen as H.264 video, and a
 //!      data channel `input` the admin's mouse and keyboard come back on. siri-api only passes the two setup
 //!      messages (offer, answer); the picture never goes through it;
-//!   3. while connected the screen shows a red banner with an End button (event `remote-state`).
+//!   3. while connected the screen shows who is connected, chat and Disconnect (event `remote-state`).
+//! All of this lives in a small window of its own, bottom-right and on top (remote_window.rs), not in the billing
+//! screen.
 //! The connection is encrypted end to end (WebRTC's DTLS/SRTP). Only a session siri-api asked for, that the cashier
 //! allowed, is ever answered; one session at a time.
 
@@ -80,6 +82,7 @@ fn emit(event: &str, payload: Value) {
 
 fn state(state: &str, admin: &str, note: &str) {
     emit("remote-state", json!({"state": state, "admin_name": admin, "note": note}));
+    crate::remote_window::on_state(state, admin, note);
 }
 
 fn client() -> reqwest::Client {
@@ -191,6 +194,7 @@ async fn on_message(m: &Value) {
             }
             store_log::event("info", "remote", &format!("{admin} asks to connect (session {sid})"));
             emit("remote-request", json!({"session_id": sid, "admin_name": admin, "seconds": secs}));
+            crate::remote_window::on_request(&sid, &admin, secs);
         }
         "answer" => {
             let sdp = body.get("sdp").and_then(Value::as_str).unwrap_or("").to_string();

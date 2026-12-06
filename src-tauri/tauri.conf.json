@@ -31,7 +31,8 @@
         "main-capability",
         "default-capabilities",
         "store-log-capability",
-        "startup-capability"
+        "startup-capability",
+        "remote-help-capability"
       ]
     },
     "withGlobalTauri": true

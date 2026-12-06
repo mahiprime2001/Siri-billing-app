@@ -1,0 +1,223 @@
+<!doctype html>
+<!-- The cashier's small remote-help window (src-tauri/src/remote_window.rs), like RustDesk's connection window:
+     Allow / Deny, who is connected, chat, Disconnect. Plain HTML on purpose: the billing screens must not load here.
+     Rust holds the state and sends all of it on every change (event "remote-window"). -->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Siri Remote Help</title>
+<style>
+  :root { color-scheme: light; --blue: #1d4ed8; --red: #dc2626; --green: #16a34a; --slate: #475569; --line: #e2e8f0; }
+  * { box-sizing: border-box; }
+  html, body { height: 100%; }
+  body { margin: 0; font: 14px/1.45 "Segoe UI", system-ui, sans-serif; color: #0f172a; background: #f8fafc;
+         display: flex; flex-direction: column; user-select: none; overflow: hidden; }
+  [hidden] { display: none !important; }
+
+  .band { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 8px 14px;
+          color: #fff; font-size: 12px; font-weight: 600; letter-spacing: .02em; background: var(--slate); }
+  .band.request { background: var(--blue); }
+  .band.connecting { background: #b45309; }
+  .band.live { background: var(--red); }
+  .band .dot { width: 8px; height: 8px; border-radius: 50%; background: #fff; display: inline-block; margin-right: 7px; }
+  .band.live .dot { animation: pulse 1.4s ease-in-out infinite; }
+  @keyframes pulse { 50% { opacity: .25; } }
+  .band .clock { font-variant-numeric: tabular-nums; opacity: .95; }
+
+  .who { display: flex; align-items: center; gap: 12px; padding: 14px; background: #fff; border-bottom: 1px solid var(--line); }
+  .avatar { flex: none; width: 46px; height: 46px; border-radius: 50%; display: flex; align-items: center; justify-content: center;
+            font-size: 18px; font-weight: 700; color: #fff; background: var(--blue); }
+  .who .name { font-size: 16px; font-weight: 700; line-height: 1.2; word-break: break-word; }
+  .who .what { color: var(--slate); font-size: 13px; margin-top: 2px; }
+
+  .main { flex: 1; min-height: 0; display: flex; flex-direction: column; }
+  .pad { padding: 16px 14px; }
+  .bar { height: 6px; background: var(--line); border-radius: 3px; overflow: hidden; margin: 10px 0 4px; }
+  .bar > div { height: 100%; background: var(--blue); transition: width 1s linear; }
+  .muted { color: #64748b; font-size: 12px; }
+  .safe { margin-top: 14px; padding: 10px 12px; border-radius: 8px; background: #eff6ff; color: #1e3a8a; font-size: 12px; }
+
+  .chat { flex: 1; min-height: 0; overflow-y: auto; padding: 12px; display: flex; flex-direction: column; gap: 6px; user-select: text; }
+  .chat .empty { margin: auto; text-align: center; color: #94a3b8; font-size: 13px; }
+  .msg { max-width: 82%; padding: 7px 11px; border-radius: 14px; white-space: pre-wrap; word-break: break-word; }
+  .msg.admin { align-self: flex-start; background: #e2e8f0; border-bottom-left-radius: 4px; }
+  .msg.store { align-self: flex-end; background: var(--green); color: #fff; border-bottom-right-radius: 4px; }
+  .msg.system { align-self: center; background: transparent; color: #64748b; font-size: 12px; padding: 2px; text-align: center; }
+  .msg .t { display: block; font-size: 10px; opacity: .65; margin-top: 2px; text-align: right; }
+
+  form.send { display: flex; gap: 6px; padding: 10px 12px; border-top: 1px solid var(--line); background: #fff; }
+  form.send input { flex: 1; min-width: 0; font: inherit; padding: 8px 10px; border: 1px solid #cbd5e1; border-radius: 8px; outline: none; }
+  form.send input:focus { border-color: var(--blue); box-shadow: 0 0 0 3px rgba(29, 78, 216, .15); }
+  .err { color: var(--red); font-size: 12px; padding: 0 12px 6px; background: #fff; }
+
+  .actions { display: flex; gap: 10px; padding: 12px 14px 14px; background: #fff; border-top: 1px solid var(--line); }
+  button { font: inherit; padding: 9px 16px; border-radius: 8px; border: 1px solid #cbd5e1; background: #fff; cursor: pointer; font-weight: 600; }
+  button:disabled { opacity: .55; cursor: default; }
+  button:not(:disabled):hover { filter: brightness(.95); }
+  button.grow { flex: 1; }
+  button.allow { background: var(--green); border-color: var(--green); color: #fff; }
+  button.danger { background: var(--red); border-color: var(--red); color: #fff; }
+  button.sendbtn { background: var(--blue); border-color: var(--blue); color: #fff; padding: 8px 14px; }
+
+  .center { flex: 1; display: flex; flex-direction: column; align-items: center; justify-content: center; text-align: center; gap: 10px; padding: 20px; }
+  .spin { width: 28px; height: 28px; border: 3px solid #cbd5e1; border-top-color: #b45309; border-radius: 50%; animation: s .8s linear infinite; }
+  @keyframes s { to { transform: rotate(360deg); } }
+</style>
+</head>
+<body>
+  <div id="band" class="band"><span><span class="dot"></span><span id="bandText">Remote help</span></span><span id="clock" class="clock"></span></div>
+
+  <div id="who" class="who">
+    <div id="avatar" class="avatar">?</div>
+    <div><div id="name" class="name">—</div><div id="what" class="what"></div></div>
+  </div>
+
+  <!-- request: Allow / Deny -->
+  <div id="v-request" class="main" hidden>
+    <div class="pad">
+      <div>They will see this screen and can use the mouse and keyboard to help you.</div>
+      <div class="bar"><div id="left-bar" style="width:100%"></div></div>
+      <div class="muted" id="left-text"></div>
+      <div class="safe">You can press <b>Disconnect</b> in this window at any time to stop it.</div>
+    </div>
+    <div style="flex:1"></div>
+    <div class="actions">
+      <button id="deny" class="grow">Deny</button>
+      <button id="allow" class="grow allow">Allow</button>
+    </div>
+  </div>
+
+  <!-- connecting -->
+  <div id="v-connecting" class="main" hidden>
+    <div class="center"><div class="spin"></div><div>Connecting…</div><div class="muted">This takes a few seconds.</div></div>
+    <div class="actions"><button id="cancel" class="grow danger">Cancel</button></div>
+  </div>
+
+  <!-- live: chat + Disconnect -->
+  <div id="v-live" class="main" hidden>
+    <div id="chat" class="chat"></div>
+    <div id="chat-err" class="err" hidden></div>
+    <form id="send" class="send" autocomplete="off">
+      <input id="draft" maxlength="2000" placeholder="Type a message…">
+      <button type="submit" class="sendbtn">Send</button>
+    </form>
+    <div class="actions"><button id="end" class="grow danger">Disconnect</button></div>
+  </div>
+
+  <!-- ended -->
+  <div id="v-ended" class="main" hidden>
+    <div class="center">
+      <div style="font-size:16px;font-weight:700">Session ended</div>
+      <div id="ended-note" class="muted"></div>
+      <div class="muted">This window closes by itself.</div>
+    </div>
+    <div class="actions"><button id="close" class="grow">Close</button></div>
+  </div>
+
+<script>
+  const T = window.__TAURI__;
+  const $ = (id) => document.getElementById(id);
+  const call = (cmd, args) => (T ? T.core.invoke(cmd, args) : Promise.reject("not in the app"));
+  const EMPTY = '<div class="empty">Messages from the admin show here.<br>You can reply below.</div>';
+
+  let st = { phase: "idle" };
+  let got = Date.now();        // when `st` arrived: the clocks count on from there
+  let shownChat = -1;
+  let busy = false;
+
+  const initials = (n) => (String(n || "?").trim().split(/\s+/).map((w) => w[0]).join("").slice(0, 2) || "?").toUpperCase();
+  const mmss = (s) => { s = Math.max(0, Math.floor(s)); const h = Math.floor(s / 3600), m = Math.floor((s % 3600) / 60), x = s % 60;
+                        return (h ? h + ":" + String(m).padStart(2, "0") : m) + ":" + String(x).padStart(2, "0"); };
+  const hhmm = (ms) => new Date(ms).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+
+  function render() {
+    const p = st.phase;
+    for (const v of ["request", "connecting", "live", "ended"]) $("v-" + v).hidden = p !== v;
+    $("who").hidden = p === "idle";
+    $("band").className = "band " + p;
+    $("bandText").textContent = { request: "Remote help request", connecting: "Connecting", live: "Connected · being controlled",
+                                  ended: "Session ended", idle: "Remote help" }[p] || "Remote help";
+    const admin = st.admin_name || "An admin";
+    $("avatar").textContent = initials(admin);
+    $("avatar").style.background = p === "live" ? "var(--red)" : p === "ended" ? "var(--slate)" : "var(--blue)";
+    $("name").textContent = admin;
+    $("what").textContent = { request: "wants to see and control this computer", connecting: "is connecting to this computer…",
+                              live: "is viewing and controlling this computer", ended: "is no longer connected" }[p] || "";
+    $("ended-note").textContent = st.note ? "Reason: " + st.note : "";
+    $("allow").disabled = $("deny").disabled = busy;
+    renderChat();
+    tick();
+  }
+
+  function renderChat() {
+    const list = st.chat || [];
+    if (list.length === shownChat) return;
+    shownChat = list.length;
+    const box = $("chat");
+    if (!list.length) { box.innerHTML = EMPTY; return; }
+    box.textContent = "";
+    for (const m of list) {
+      const d = document.createElement("div");
+      d.className = "msg " + (m.from === "store" ? "store" : m.from === "admin" ? "admin" : "system");
+      d.textContent = m.text;
+      if (m.from !== "system" && m.at) { const t = document.createElement("span"); t.className = "t"; t.textContent = hhmm(m.at); d.appendChild(t); }
+      box.appendChild(d);
+    }
+    box.scrollTop = box.scrollHeight;
+  }
+
+  function tick() {
+    const since = (Date.now() - got) / 1000;
+    if (st.phase === "request" && st.seconds_left != null) {
+      const left = Math.max(0, Math.round(st.seconds_left - since));
+      $("left-text").textContent = "Refused automatically in " + left + " s if nobody answers.";
+      $("left-bar").style.width = (st.seconds_total ? (100 * left) / st.seconds_total : 0) + "%";
+      $("clock").textContent = left + " s";
+    } else if (st.phase === "live" && st.live_for != null) {
+      $("clock").textContent = mmss(st.live_for + since);
+    } else {
+      $("clock").textContent = "";
+    }
+  }
+
+  function show(s) {
+    if (!s) return;
+    if (s.session_id !== st.session_id) { busy = false; shownChat = -1; }
+    if (s.phase !== "request") busy = false;
+    st = s; got = Date.now();
+    render();
+  }
+
+  async function answer(allow) {
+    if (busy || st.phase !== "request") return;
+    busy = true; render();
+    try { await call("remote_respond", { sessionId: st.session_id, allow }); }
+    catch (e) { busy = false; render(); $("left-text").textContent = String(e); }
+  }
+
+  $("allow").onclick = () => answer(true);
+  $("deny").onclick = () => answer(false);
+  $("cancel").onclick = () => call("remote_end").catch(() => {});
+  $("end").onclick = () => call("remote_end").catch(() => {});
+  $("close").onclick = () => call("remote_window_close").catch(() => {});
+  $("send").onsubmit = async (e) => {
+    e.preventDefault();
+    const text = $("draft").value.trim();
+    if (!text) return;
+    $("draft").value = "";
+    $("chat-err").hidden = true;
+    try { await call("remote_chat", { text }); }
+    catch (err) { $("draft").value = text; $("chat-err").textContent = "Not sent: " + err; $("chat-err").hidden = false; }
+  };
+  document.addEventListener("keydown", (e) => { if (st.phase === "request" && e.key === "Escape") answer(false); });
+
+  setInterval(tick, 1000);
+  if (T) {
+    T.event.listen("remote-window", (e) => show(e.payload));
+    call("remote_window_state").then(show).catch(() => {});
+  }
+  render();
+</script>
+</body>
+</html>

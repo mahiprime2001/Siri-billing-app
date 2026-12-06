@@ -1,0 +1,11 @@
+{
+  "identifier": "remote-help-capability",
+  "description": "The cashier's small remote-help window (remote_window.rs, public/remote-help.html): Allow / Deny, chat, Disconnect",
+  "windows": [
+    "remote-help"
+  ],
+  "permissions": [
+    "core:event:default",
+    "allow-remote-help"
+  ]
+}

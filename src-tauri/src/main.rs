@@ -36,6 +36,7 @@ mod update_relaunch;
 mod remote;
 mod remote_screen;
 mod remote_tools;
+mod remote_window;
 mod startup_update;
 
 /// A fresh random key each start: proves to the local Python backend that a session request comes from the front door.
@@ -647,6 +648,8 @@ fn main() {
             remote::remote_respond,
             remote::remote_end,
             remote_tools::remote_chat,
+            remote_window::remote_window_state,
+            remote_window::remote_window_close,
             startup_update::startup_state,
             startup_update::startup_skip,
             startup_update::startup_install,
