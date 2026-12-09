@@ -116,6 +116,15 @@ fn offline_answer() -> Response {
     json_response(503, json!({"message": OFFLINE_MESSAGE, "code": "offline", "retryable": true}))
 }
 
+/// Marks a "needs internet" answer with why; `handle_in` counts it only if it is what reaches the screen.
+const NEEDS_INTERNET: &str = "x-needs-internet";
+
+fn needs_internet(why: &'static str) -> Response {
+    let mut r = offline_answer();
+    r.headers_mut().insert(NEEDS_INTERNET, HeaderValue::from_static(why));
+    r
+}
+
 fn random_hex(db: &OfflineDb, bytes: i64) -> String {
     db.with_conn(|c| c.query_row("SELECT lower(hex(randomblob(?1)))", params![bytes], |r| r.get::<_, String>(0)))
         .unwrap_or_else(|_| format!("{:x}", Utc::now().timestamp_nanos_opt().unwrap_or(0)))
@@ -517,7 +526,12 @@ pub async fn handle_in(req: Request, db: &'static OfflineDb, online: bool) -> Re
     req.extensions_mut().insert(Ctx { session: Session { siri_token: token_now, ..s }, online: online_now });
     req.extensions_mut().insert(DbRef(db));
     let py = crate::offline_answers::python_dir().unwrap_or_default();
-    crate::offline_answers::handle_with(req, crate::offline_answers::Upstream::Siri, Some(db), online_now, "", &py).await
+    let mut answer = crate::offline_answers::handle_with(req, crate::offline_answers::Upstream::Siri, Some(db), online_now, "", &py).await;
+    // counted only when the screen really got "needs internet" (a remembered answer that took its place is not)
+    if let Some(why) = answer.headers_mut().remove(NEEDS_INTERNET) {
+        crate::offline_answers::note_needs_internet(method.as_str(), &path, why.to_str().unwrap_or("offline"));
+    }
+    answer
 }
 
 async fn body_json(req: Request) -> Value {
@@ -709,8 +723,7 @@ pub async fn forward(req: Request) -> Response {
         return json_response(404, json!({"message": "Not found"}));
     };
     if !ctx.online {
-        crate::offline_answers::note_needs_internet(method.as_str(), &path, "offline");
-        return offline_answer();
+        return needs_internet("offline");
     }
     let has_body = matches!(method, Method::POST | Method::PUT | Method::PATCH | Method::DELETE);
     let mut body = body_json(req).await;
@@ -812,15 +825,13 @@ pub async fn forward(req: Request) -> Response {
                 // it never left this PC: the offline path takes it (a bill is numbered and queued here)
                 Special::Bill | Special::Queueable(_) => unsure(db, &s, &special, &target, &request_id, &body, &format!("not sent: {e}")).await,
                 _ => {
-                    crate::offline_answers::note_needs_internet(method.as_str(), &path, "not sent");
-                    offline_answer()
+                    needs_internet("not sent")
                 }
             }
         }
         Outcome::Unsure(e) if has_body => unsure(db, &s, &special, &target, &request_id, &body, &e).await,
         Outcome::Unsure(_) => {
-            crate::offline_answers::note_needs_internet(method.as_str(), &path, "no answer");
-            offline_answer()
+            needs_internet("no answer")
         }
     }
 }

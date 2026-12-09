@@ -201,6 +201,24 @@ fn remembered_products(db: &'static OfflineDb, who: &str, answer_key: &str) -> O
     Some(r)
 }
 
+/// Reads the whole shop shares: a cashier with no remembered answer of their own may be shown a coworker's
+/// (same store), e.g. after a restart with no internet (Kurnool South 2026-12-06). Per-person reads are not here.
+const SHOP_WIDE: [&str; 8] = ["/api/products", "/api/settings", "/api/stores", "/api/user-stores", "/api/stores/current",
+                              "/api/hsn-codes", "/api/customers", "/api/users"];
+
+/// The answer key to replay for this person: their own if remembered, else the newest coworker's at the same store.
+fn usable_key(db: &OfflineDb, who: &str, path: &str, path_and_query: &str) -> String {
+    let own = format!("{who}|GET {path_and_query}");
+    if who == "-" || !SHOP_WIDE.contains(&path) || db.get_answer(&own).is_some() {
+        return own;
+    }
+    let Some(store) = crate::offline_bills::store_of(db, who) else { return own };
+    db.answer_keys_for(&format!("GET {path_and_query}")).into_iter()
+        .find(|k| k.split_once('|').map(|(other, _)| other != "bills"
+            && crate::offline_bills::store_of(db, other).as_deref() == Some(store.as_str())).unwrap_or(false))
+        .unwrap_or(own)
+}
+
 /// A remembered read (settings, stores, customers...) for this person; customers added offline stay in the list.
 fn remembered_read(db: Option<&'static OfflineDb>, path: &str, answer_key: &str) -> Option<Response> {
     let (status, ctype, body, saved_at) = db.and_then(|d| d.get_answer(answer_key))?;
@@ -553,7 +571,7 @@ pub async fn handle_with(req: Request, up: impl Into<Upstream>, db: Option<&'sta
             let who = person(req.headers());
             let answer_key = format!("{who}|GET {path_and_query}");
             if !online {
-                if let Some(r) = remembered_products(db, &who, &answer_key) {
+                if let Some(r) = remembered_products(db, &who, &usable_key(db, &who, &path, &path_and_query)) {
                     return r;
                 }
                 return forward(req, up).await;
@@ -562,7 +580,7 @@ pub async fn handle_with(req: Request, up: impl Into<Upstream>, db: Option<&'sta
             // the internet is up but the server had a problem (database trouble, no answer in time): the remembered
             // list is better than an empty billing screen
             if answer.status().is_server_error() {
-                if let Some(r) = remembered_products(db, &who, &answer_key) {
+                if let Some(r) = remembered_products(db, &who, &usable_key(db, &who, &path, &path_and_query)) {
                     return r;
                 }
             }
@@ -583,8 +601,10 @@ pub async fn handle_with(req: Request, up: impl Into<Upstream>, db: Option<&'sta
     if replayable(&method, &path) {
         let who = person(req.headers());
         let answer_key = format!("{who}|GET {path_and_query}");
+        // only worked out when a replay is needed (it reads the store links)
+        let replay_key = || db.map(|d| usable_key(d, &who, &path, &path_and_query)).unwrap_or_else(|| answer_key.clone());
         if !online {
-            if let Some(r) = remembered_read(db, &path, &answer_key) {
+            if let Some(r) = remembered_read(db, &path, &replay_key()) {
                 return r;
             }
             return forward(req, up).await;
@@ -592,7 +612,7 @@ pub async fn handle_with(req: Request, up: impl Into<Upstream>, db: Option<&'sta
         // online: pass through, and remember a good JSON answer for later
         let answer = forward(req, up).await;
         if answer.status().is_server_error() {
-            if let Some(r) = remembered_read(db, &path, &answer_key) {
+            if let Some(r) = remembered_read(db, &path, &replay_key()) {
                 return r;                                   // the server had a problem: the remembered answer
             }
         }
@@ -685,7 +705,11 @@ mod tests {
                     json!({"auth_ok": true, "access_token": "from-python", "via": "front-door"})
                 } else if path == "/api/auth/login" {
                     return json_response(StatusCode::UNAUTHORIZED, json!({"message": "Invalid email or password"}));
-                } else if SERVER_TROUBLE.load(Ordering::Relaxed) {
+                } else if SERVER_TROUBLE.load(Ordering::Relaxed)
+                    // only the trouble test's own people see it (tests run side by side)
+                    && req.headers().get("authorization").and_then(|v| v.to_str().ok())
+                        .map(|a| [token("trouble-u"), token("trouble-nobody")].iter().any(|t| a.ends_with(t.as_str())))
+                        .unwrap_or(false) {
                     return json_response(StatusCode::SERVICE_UNAVAILABLE, json!({"error": "database_unavailable"}));
                 } else {
                     json!({"path": path, "n": calls.load(Ordering::Relaxed)})
@@ -750,6 +774,35 @@ mod tests {
         // another person has nothing remembered: Python answers for them
         handle_with(get("/api/settings", "u2"), port, Some(db), false, "k1", std::path::Path::new(".")).await;
         assert_eq!(calls.load(Ordering::Relaxed), before + 1);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_cashier_with_nothing_remembered_is_shown_a_coworkers_copy_from_the_same_shop_only() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let port = fake_python(calls.clone()).await;
+        let db = leak(OfflineDb::open_in_memory().unwrap());
+        db.upsert_records("UserStores", &[json!({"id": "l1", "userId": "cw-a", "storeId": "s1"}),
+                                          json!({"id": "l2", "userId": "cw-b", "storeId": "s1"}),
+                                          json!({"id": "l3", "userId": "cw-c", "storeId": "s2"})], "t").unwrap();
+        let dir = std::path::Path::new(".");
+        // only cw-a used these screens online
+        for p in ["/api/stores", "/api/products?limit=10", "/api/notifications"] {
+            handle_with(get(p, "cw-a"), port, Some(db), true, "k1", dir).await;
+        }
+        let before = calls.load(Ordering::Relaxed);
+        // cw-b (same shop), offline: cw-a's copies of shop-wide screens
+        let stores = handle_with(get("/api/stores", "cw-b"), port, Some(db), false, "k1", dir).await;
+        assert!(stores.headers().get("x-offline-answer-from").is_some());
+        assert_eq!(body(stores).await["path"], "/api/stores");
+        let products = handle_with(get("/api/products?limit=10", "cw-b"), port, Some(db), false, "k1", dir).await;
+        assert!(products.headers().get("x-offline-answer-from").is_some());
+        assert_eq!(calls.load(Ordering::Relaxed), before, "both came from the copy");
+        // notifications are per person: never another person's
+        handle_with(get("/api/notifications", "cw-b"), port, Some(db), false, "k1", dir).await;
+        assert_eq!(calls.load(Ordering::Relaxed), before + 1);
+        // cw-c works at another shop: never shown s1's copy
+        handle_with(get("/api/stores", "cw-c"), port, Some(db), false, "k1", dir).await;
+        assert_eq!(calls.load(Ordering::Relaxed), before + 2);
     }
 
     #[tokio::test(flavor = "multi_thread")]

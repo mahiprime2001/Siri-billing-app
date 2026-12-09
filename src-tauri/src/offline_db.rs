@@ -256,6 +256,19 @@ impl OfflineDb {
         Ok(())
     }
 
+    /// Every remembered answer key for one request (any person), newest first: "<who>|GET /api/stores".
+    pub fn answer_keys_for(&self, request: &str) -> Vec<String> {
+        let conn = self.conn.lock().unwrap();
+        let suffix = format!("|{request}");
+        let Ok(mut stmt) = conn.prepare(
+            "SELECT key FROM answers WHERE length(key) > length(?1) AND substr(key, length(key) - length(?1) + 1) = ?1
+             ORDER BY saved_at DESC",
+        ) else { return Vec::new() };
+        stmt.query_map(params![suffix], |r| r.get::<_, String>(0))
+            .map(|rows| rows.filter_map(|r| r.ok()).collect())
+            .unwrap_or_default()
+    }
+
     /// The last good answer to one read: (status, content type, body, saved at).
     pub fn get_answer(&self, key: &str) -> Option<(u16, String, Vec<u8>, String)> {
         let conn = self.conn.lock().unwrap();
