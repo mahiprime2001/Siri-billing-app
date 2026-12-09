@@ -62,9 +62,6 @@
       "icons/Square310x310Logo.png",
       "icons/StoreLogo.png"
     ],
-    "externalBin": [
-      "binaries/Siribilling-backend"
-    ],
     "windows": {
       "certificateThumbprint": null,
       "digestAlgorithm": "sha256",

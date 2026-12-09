@@ -124,52 +124,8 @@ jobs:
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
 
-      # --------------------------------------------------
-      # 9. Setup Python
-      # --------------------------------------------------
-      - name: Setup Python
-        uses: actions/setup-python@v5
-        with:
-          python-version: '3.11'
-
-      # --------------------------------------------------
-      # 10. Setup uv
-      # --------------------------------------------------
-      - name: Setup uv
-        uses: astral-sh/setup-uv@v4
-        with:
-          version: "latest"
-
-      # --------------------------------------------------
-      # 11. Install Python dependencies with uv
-      # --------------------------------------------------
-      - name: Install Python dependencies
-        shell: bash
-        run: |
-          cd backend
-          uv sync
-
-      # --------------------------------------------------
-      # 12. Build Python backend with PyInstaller
-      # --------------------------------------------------
-      - name: Build backend executable
-        shell: bash
-        run: |
-          cd backend
-          uv run pyinstaller --clean --runtime-tmpdir . --name "Siribilling-backend-x86_64-pc-windows-msvc" --onefile --add-data ".env:." --add-data "utils:utils" --add-data "config:config" --add-data "logger:logger" --add-data "background_tasks:background_tasks" --add-data "routes:routes" --add-data "auth:auth" --add-data "data_access:data_access" --add-data "helpers:helpers" --add-data "notifications:notifications" --add-data "session_logging:session_logging"  main.py
-          echo "✅ PyInstaller build complete"
-          ls -lah dist/
-
-      # --------------------------------------------------
-      # 13. Copy backend binary to Tauri binaries
-      # --------------------------------------------------
-      - name: Copy backend binary to Tauri
-        shell: bash
-        run: |
-          mkdir -p src-tauri/binaries
-          cp backend/dist/*.exe src-tauri/binaries/
-          echo "✅ Copied backend executable to src-tauri/binaries"
-          ls -lah src-tauri/binaries/
+      # (Steps 9-13 used to build the Python backend with PyInstaller. Removed 2026-12: the app runs in Rust
+      #  direct mode only and no longer ships or starts a Python backend.)
 
       # --------------------------------------------------
       # 14. Build Tauri app (MSI only)
@@ -292,7 +248,7 @@ jobs:
           else
             gh release create "$TAG" \
               --title "Release $TAG" \
-              --notes "Auto-release $TAG\nBuilt with Tauri 2 • Next.js 16 • Python backend" \
+              --notes "Auto-release $TAG\nBuilt with Tauri 2 • Next.js 16 • Rust direct mode" \
               --latest \
               "$MSI_FILE" \
               "$SIG_FILE" \

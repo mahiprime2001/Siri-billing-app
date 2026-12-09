@@ -945,6 +945,27 @@ pub fn python_has_queued_work(python_dir: &std::path::Path) -> bool {
     })
 }
 
+const PYTHON_QUEUES: [&str; 4] = ["offline_bill_queue.json", "offline_damage_return_queue.json",
+                                  "offline_return_order_queue.json", "offline_transfer_verification_queue.json"];
+
+/// Since there is no Python backend any more, nothing can send what Python queued. Say so loudly at every start,
+/// with a copy of each waiting item in the shipped log (siri-api keeps it), so nothing is lost silently. Files stay.
+pub fn report_python_leftovers(python_dir: &std::path::Path) {
+    for name in PYTHON_QUEUES {
+        let Some(items) = std::fs::read_to_string(python_dir.join("json").join(name)).ok()
+            .and_then(|t| serde_json::from_str::<Value>(&t).ok())
+            .and_then(|v| v.as_array().cloned())
+            .filter(|a| !a.is_empty()) else { continue };
+        store_log::event("error", "direct", &format!(
+            "PYTHON LEFTOVER: {name} still holds {} unsent item(s) and there is no Python backend to send them; a copy of each follows, the file is kept", items.len()));
+        for (n, item) in items.iter().enumerate() {
+            let text = item.to_string();
+            let cut: String = text.chars().take(8000).collect();
+            store_log::event("error", "direct", &format!("PYTHON LEFTOVER {name} #{}: {cut}", n + 1));
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1233,6 +1254,19 @@ mod tests {
         assert!(python_has_queued_work(&d));
         std::fs::write(d.join("json").join("offline_return_order_queue.json"), "[]").unwrap();
         assert!(!python_has_queued_work(&d));
+    }
+
+    #[test]
+    fn python_leftovers_are_reported_and_the_files_kept() {
+        let d = std::env::temp_dir().join(format!("direct-pyleft-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(d.join("json"));
+        let f = d.join("json").join("offline_bill_queue.json");
+        std::fs::write(&f, r#"[{"queue_id":"q1","bill_number":"INV-X-1"}]"#).unwrap();
+        std::fs::write(d.join("json").join("offline_damage_return_queue.json"), "not json").unwrap();
+        report_python_leftovers(&d);                       // must not panic on a broken file
+        assert!(f.exists(), "the queue file is never deleted");
+        assert!(python_has_queued_work(&d));
+        let _ = std::fs::remove_dir_all(&d);
     }
 }
 

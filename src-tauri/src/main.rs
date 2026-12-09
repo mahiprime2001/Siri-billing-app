@@ -13,8 +13,7 @@ use std::os::windows::process::CommandExt;
 
 use tauri::{Manager, RunEvent, WindowEvent, WebviewWindowBuilder, WebviewUrl};
 use tauri::webview::{PageLoadEvent, Url as TauriUrl};
-use tauri_plugin_shell::process::{CommandChild, CommandEvent};
-use tauri_plugin_shell::ShellExt;
+use tauri_plugin_shell::process::CommandChild;
 use tauri_plugin_log::{Builder as LogBuilder, Target, TargetKind};
 use tauri_plugin_updater::UpdaterExt;
 use log::{info, error, warn, debug};
@@ -691,12 +690,9 @@ fn main() {
                     billing_pause::start(exe_dir.join("data").join("billing-pause.json"));
                 }
 
-                // Rust offline mode, milestone 1: with the store's `rust_front` switch on, Rust takes :8080 (where every
-                // screen calls) and the Python backend moves behind it to :8081. Off (the default): nothing changes.
-                let use_front_door = std::env::current_exe().ok()
-                    .and_then(|p| p.parent().map(|d| d.join("data").join("siri_switches.json")))
-                    .map(|py| front_door::wanted(&py, &front_door::own_decision_file(&app_data_dir)))
-                    .unwrap_or(false);
+                // Rust answers on :8080 (where every screen calls). Since 2026-12 the Python backend is no longer
+                // shipped, so this no longer depends on the store's `rust_front` switch.
+                let use_front_door = true;
                 // A stale copy of this app (e.g. the old version left running by an update) must not keep :8080.
                 // Done before the front door and the backend start, so neither meets it.
                 port_guard::close_orphan_backends();
@@ -720,15 +716,15 @@ fn main() {
                         // Was paused 2026-11-26 (Nellore): direct mode sent no CORS headers, so the screens' browser
                         // blocked every answer. Fixed in front_door.rs (every answer carries CORS); the store switch
                         // `rust_direct` decides again.
-                        const DIRECT_MODE_ALLOWED: bool = true;
-                        if DIRECT_MODE_ALLOWED && front_door::direct_wanted(&py_data.join("siri_switches.json"), &own) {
-                            if direct::python_has_queued_work(&py_data) {
-                                store_log::event("warn", "direct",
-                                                 "rust_direct is on, but the Python side still has queued work: starting Python this time");
-                            } else {
-                                direct::start(siri_api_base(), own);
-                            }
+                        // Since 2026-12 there is no Python backend: direct mode is the only mode, whatever the
+                        // `rust_direct` switch says. Work Python left unsent (none was found on any shop PC) is
+                        // reported loudly, with a copy in the shipped log, and its files are left untouched.
+                        if direct::python_has_queued_work(&py_data) {
+                            direct::report_python_leftovers(&py_data);
                         }
+                        direct::start(siri_api_base(), own);
+                    } else {
+                        direct::start(siri_api_base(), front_door::own_decision_file(&app_data_dir));
                     }
                 }
                 let mode = if direct::is_direct() { "rust direct (no python)" }
@@ -742,74 +738,8 @@ fn main() {
                 info!("=================================================");
                 info!("✅ Updater plugin initialized successfully");
 
-                let handle = app.app_handle();
-
-                info!("=================================================");
-                info!("🔌 Starting Backend Sidecar");
-                info!("=================================================");
-
-                // Guard against a second backend process: whether this is a
-                // duplicate launch that slipped past single-instance (e.g. a
-                // rapid double-click race) or a leftover orphan from a prior
-                // crash, spawning another Siribilling-backend.exe on top of a
-                // live one causes two writers to hit the same local JSON files
-                // (bills/products/inventory) with no cross-process locking,
-                // which can corrupt them. So before spawning, check if a
-                // backend is already answering on :8080; if so, reuse it
-                // instead of starting a duplicate.
-                let backend_already_running = Client::builder()
-                    .timeout(Duration::from_millis(800))
-                    .build()
-                    .ok()
-                    .and_then(|c| c.get(&backend_url("/api/health")).send().ok())
-                    .map(|r| r.status().is_success())
-                    .unwrap_or(false);
-
-                if direct::is_direct() {
-                    info!("✅ Rust direct mode: the Python backend is not started.");
-                } else if backend_already_running {
-                    info!("✅ Backend already running and healthy on :8080 — reusing it, not spawning a duplicate.");
-                } else {
-                    let cmd = handle.shell().sidecar("Siribilling-backend")?
-                        .env("SIRI_BACKEND_PORT", BACKEND_PORT.load(std::sync::atomic::Ordering::Relaxed).to_string())
-                        .env("SIRI_FRONT_KEY", if BACKEND_PORT.load(std::sync::atomic::Ordering::Relaxed) == front_door::BACKEND_PORT_BEHIND { FRONT_KEY.as_str() } else { "" });
-                    let (mut rx, command_child) = cmd.spawn()?;
-                    let pid = command_child.pid();
-
-                    info!("✅ Backend spawned successfully");
-                    info!("🆔 Process ID: {}", pid);
-                    store_log::event("info", "sidecar", &format!("backend started pid={}", pid));
-
-                    *child_handle.lock().unwrap() = Some(command_child);
-
-                    let child_handle_clone = Arc::clone(&child_handle);
-                    tauri::async_runtime::spawn(async move {
-                        while let Some(event) = rx.recv().await {
-                            match event {
-                                CommandEvent::Stdout(line) => {
-                                    let output = String::from_utf8_lossy(&line);
-                                    info!("🔵 [Backend] {}", output.trim());
-                                }
-                                CommandEvent::Stderr(line) => {
-                                    let output = String::from_utf8_lossy(&line);
-                                    error!("🔴 [Backend] {}", output.trim());
-                                }
-                                CommandEvent::Error(err) => {
-                                    error!("❌ [Backend] Error: {}", err);
-                                    store_log::event("error", "sidecar", &format!("backend error: {}", err));
-                                }
-                                CommandEvent::Terminated(payload) => {
-                                    warn!("⚠️ [Backend] Terminated with code: {:?}", payload.code);
-                                    store_log::event("error", "sidecar", &format!("backend terminated code={:?}", payload.code));
-                                }
-                                _ => {}
-                            }
-                        }
-
-                        let _ = child_handle_clone.lock().unwrap().take();
-                        warn!("🛑 Backend sidecar process ended");
-                    });
-                }
+                // No Python backend any more (2026-12): Rust answers every screen itself (direct.rs).
+                info!("✅ Rust direct mode: no Python backend is shipped or started.");
 
                 let main_win = app.get_webview_window("main").unwrap();
 
