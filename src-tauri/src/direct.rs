@@ -254,8 +254,21 @@ async fn keep_logins_fresh(db: &'static OfflineDb) {
                 }
             }
             Outcome::Answer(401, _, b) if login_is_dead(&b) => {
-                let _ = db.with_conn(|c| c.execute("UPDATE sessions SET siri_token = NULL WHERE siri_token = ?1", params![old]));
-                store_log::event("warn", "direct", "a siri-api login ran out: that person is asked to log in again");
+                let users: Vec<String> = db.with_conn(|c| {
+                    let mut st = c.prepare("SELECT DISTINCT user_id FROM sessions WHERE siri_token = ?1")?;
+                    let rows = st.query_map(params![old], |r| r.get::<_, String>(0))?.collect::<rusqlite::Result<Vec<_>>>();
+                    rows
+                }).unwrap_or_default();
+                for user_id in users {
+                    match renew_with_pass(db, &user_id).await {
+                        PassRenewal::Got(t) => set_siri_token(db, &user_id, Some(&t)),
+                        _ => {
+                            let _ = db.with_conn(|c| c.execute("UPDATE sessions SET siri_token = NULL WHERE user_id = ?1 AND siri_token = ?2",
+                                                               params![user_id, old]));
+                            store_log::event("warn", "direct", "a siri-api login ran out and the store pass could not renew it yet");
+                        }
+                    }
+                }
             }
             _ => {}
         }
@@ -267,6 +280,60 @@ pub fn any_siri_token() -> Option<String> {
     crate::shadow::database()?.with_conn(|c| c.query_row(
         "SELECT siri_token FROM sessions WHERE siri_token IS NOT NULL AND siri_token <> '' ORDER BY last_seen DESC LIMIT 1",
         [], |r| r.get::<_, String>(0)).optional()).ok().flatten()
+}
+
+/// When each person last asked siri-api for a login with their store pass (at most every RELOGIN_EVERY).
+fn pass_tries() -> &'static Mutex<HashMap<String, Instant>> {
+    static T: OnceLock<Mutex<HashMap<String, Instant>>> = OnceLock::new();
+    T.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// What the person's store pass got from siri-api.
+enum PassRenewal {
+    /// a fresh 2-hour siri-api login
+    Got(String),
+    /// siri-api did not answer (or was asked a moment ago): try again later, do not log the person out
+    NotNow,
+    /// no pass, or every pass was refused (cancelled by an admin, person removed or moved to another store)
+    NoPass,
+}
+
+/// The siri-api login ran out while this person is still working on this PC (the PC slept through the renewal:
+/// Ballari 2026-12-12/14, Vastraalaya 2026-12-11). Their store pass (30 days, cancellable by an admin) gets a
+/// fresh login, so they are not sent to the login page. A refused pass is NOT forgotten here: queued offline
+/// bills may still need it, and the bill sender handles a cancelled pass itself.
+async fn renew_with_pass(db: &OfflineDb, user_id: &str) -> PassRenewal {
+    if let Ok(mut tries) = pass_tries().lock() {
+        if tries.get(user_id).map(|t| t.elapsed() < RELOGIN_EVERY).unwrap_or(false) {
+            return PassRenewal::NotNow;
+        }
+        tries.insert(user_id.to_string(), Instant::now());
+    }
+    let passes: Vec<String> = db.get_meta("replay_by_user").ok().flatten()
+        .and_then(|t| serde_json::from_str::<Value>(&t).ok())
+        .and_then(|all| all.get(user_id).and_then(Value::as_object).map(|m| m.values()
+            .filter_map(|p| p.as_str().filter(|p| !p.is_empty()).map(str::to_string)).collect()))
+        .unwrap_or_default();
+    let mut unsure = false;
+    for pass in passes {
+        match call(&Method::POST, "/api/store/replay/login", Some(&pass), None, LOGIN_TIMEOUT).await {
+            Outcome::Answer(200, _, b) => {
+                let fresh = serde_json::from_slice::<Value>(&b).ok()
+                    .and_then(|v| v.get("access_token").and_then(Value::as_str).map(str::to_string)).filter(|t| !t.is_empty());
+                if let Some(t) = fresh {
+                    if let Ok(mut tries) = pass_tries().lock() {
+                        tries.remove(user_id);
+                    }
+                    store_log::event("info", "direct", &format!("siri-api login renewed with the store pass for {user_id} (it had run out, e.g. while the PC slept)"));
+                    return PassRenewal::Got(t);
+                }
+                unsure = true;
+            }
+            Outcome::Answer(status, _, _) if (400..500).contains(&status) => {}
+            _ => unsure = true,
+        }
+    }
+    if unsure { PassRenewal::NotNow } else { PassRenewal::NoPass }
 }
 
 // ------------------------------------------------------------------------------------------------ replay passes
@@ -402,6 +469,17 @@ enum SiriLogin {
 async fn siri_token(db: &'static OfflineDb, s: &Session) -> SiriLogin {
     if let Some(t) = s.siri_token.clone().filter(|t| !t.is_empty()) {
         return SiriLogin::Have(t);
+    }
+    match renew_with_pass(db, &s.user_id).await {
+        PassRenewal::Got(t) => {
+            set_siri_token(db, &s.user_id, Some(&t));
+            if let Ok(mut m) = passwords().lock() {
+                m.remove(&s.email);
+            }
+            return SiriLogin::Have(t);
+        }
+        PassRenewal::NotNow => return SiriLogin::NotNow,
+        PassRenewal::NoPass => {}
     }
     let password = {
         let Ok(mut map) = passwords().lock() else { return SiriLogin::NotNow };
@@ -772,7 +850,8 @@ pub async fn forward(req: Request) -> Response {
             SiriLogin::Have(t) => outcome = call(&method, &url, Some(&t), send_body.as_ref(), timeout).await,
             SiriLogin::NotNow => {
                 give_back(&s.user_id, approval);
-                return json_response(401, json!({"msg": "Token has expired", "message": "Your session has ended. Please log in again."}));
+                return json_response(503, json!({"code": "login_renewing", "retryable": true,
+                                                 "message": "Reconnecting to the server, please try again in a moment."}));
             }
             SiriLogin::Lost => {
                 give_back(&s.user_id, approval);
@@ -1111,6 +1190,13 @@ mod tests {
                 (StatusCode::OK, Json(json!([{"id": "p1", "name": "Ring", "stock": 5}])))
             }))
             .route("/api/store/me", get(|| async { Json(json!({"store": {"id": "s1", "name": "Mypadu"}})) }))
+            // the store pass gets a fresh login; a cancelled pass is refused
+            .route("/api/store/replay/login", post(|h: HeaderMap| async move {
+                match h.get("authorization").and_then(|v| v.to_str().ok()).unwrap_or("") {
+                    "Bearer pass-s1" => (StatusCode::OK, Json(json!({"access_token": "siri-tok", "auth_ok": true}))),
+                    _ => (StatusCode::UNAUTHORIZED, Json(json!({"error": "pass_revoked"}))),
+                }
+            }))
             .route("/api/store/bills", post(move |Json(b): Json<Value>| async move {
                 n1("bill", b.clone());
                 if b["items"][0]["quantity"] == 99 {
@@ -1214,18 +1300,30 @@ mod tests {
         assert_eq!(tok_of(&t).as_deref(), Some("siri-tok"), "renewed token kept");
         set_tok("gone-tok");
         keep_logins_fresh(db).await;
-        assert_eq!(tok_of(&t), None, "a dead login is dropped");
+        assert_eq!(tok_of(&t).as_deref(), Some("siri-tok"), "a dead login is renewed with the store pass (the PC slept)");
         set_tok("siri-tok");
 
-        // the login ran out (Kurnool 2026-11-30): the screen is asked to log in, never left working "offline" for ever
+        // the login ran out while the PC slept (Ballari 2026-12-14): the store pass renews it and the cashier keeps working
+        let _ = db.with_conn(|c| c.execute("UPDATE sessions SET siri_token = 'expired-tok'", []));
+        pass_tries().lock().unwrap().clear();
+        let (code, products) = read(handle_in(req("GET", "/api/products", Some(&t), Value::Null), db, true).await).await;
+        assert_eq!((code, products[0]["id"].clone()), (200, json!("p1")), "{products}");
+        assert_eq!(tok_of(&t).as_deref(), Some("siri-tok"), "the renewed login is kept");
+
+        // ...but with the pass cancelled by an admin, the screen is asked to log in (Kurnool 2026-11-30: never left
+        // working "offline" for ever)
+        remember_passes(db, "u1", &json!({"s1": "cancelled-pass"}));
         let (_, again) = read(handle_in(req("POST", "/api/auth/login", None, json!({"email": "ok@x.com", "password": "good"})), db, true).await).await;
         let t3 = again["access_token"].as_str().unwrap().to_string();
+        remember_passes(db, "u1", &json!({"s1": "cancelled-pass"}));   // the login just handed the good pass back
+        pass_tries().lock().unwrap().clear();
         let _ = db.with_conn(|c| c.execute("UPDATE sessions SET siri_token = 'expired-tok'", []));
         let (code, ended) = read(handle_in(req("GET", "/api/products", Some(&t3), Value::Null), db, true).await).await;
         assert_eq!((code, ended["code"].clone()), (401, json!("session_ended")), "{ended}");
         assert_eq!(read(handle_in(req("GET", "/api/auth/check", Some(&t3), Value::Null), db, true).await).await.0, 401,
                    "the session is gone, so the screen shows the login page");
         // and a session that already lost its token (the stuck state) is ended at its next request
+        pass_tries().lock().unwrap().clear();
         let (code, ended) = read(handle_in(req("GET", "/api/products", Some(&t), Value::Null), db, true).await).await;
         assert_eq!((code, ended["code"].clone()), (401, json!("session_ended")), "{ended}");
         let (_, fresh) = read(handle_in(req("POST", "/api/auth/login", None, json!({"email": "ok@x.com", "password": "good"})), db, true).await).await;
