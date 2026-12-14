@@ -298,18 +298,11 @@ async fn print_html_native_inner(
     // ?? Step 2: Resolve printer name ???????????????????????????????????????
     // If no printer specified, get the system default via PowerShell so we
     // can pass it explicitly to WebView2.
+    // Asked once per print, with no console window (it used to flash a PowerShell window twice per print).
+    let system_default_printer = default_printer_name();
     let resolved_printer = if printer_name.is_empty() {
         info!("?? No printer specified ? resolving system default...");
-        let ps_out = Command::new("powershell")
-            .args(&[
-                "-NonInteractive",
-                "-ExecutionPolicy", "Bypass",
-                "-Command",
-                "(Get-CimInstance -ClassName Win32_Printer -Filter 'Default=True').Name",
-            ])
-            .output()
-            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
-            .unwrap_or_default();
+        let ps_out = system_default_printer.clone();
 
         if ps_out.is_empty() {
             return Err("Could not determine system default printer. Please select a printer manually.".to_string());
@@ -320,20 +313,6 @@ async fn print_html_native_inner(
         printer_name.clone()
     };
 
-    // Keep a copy of the system default for fallback attempts.
-    let system_default_printer = {
-        let ps_out = Command::new("powershell")
-            .args(&[
-                "-NonInteractive",
-                "-ExecutionPolicy", "Bypass",
-                "-Command",
-                "(Get-CimInstance -ClassName Win32_Printer -Filter 'Default=True').Name",
-            ])
-            .output()
-            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
-            .unwrap_or_default();
-        ps_out
-    };
 
     let printer_candidates: Vec<String> = if !system_default_printer.is_empty()
         && system_default_printer != resolved_printer
@@ -535,6 +514,24 @@ async fn print_html_native_inner(
         }
     }
     }
+}
+
+/// The Windows default printer's name ("" if none). Runs PowerShell with no console window
+/// (CREATE_NO_WINDOW), so nothing flashes on the screen when a bill is printed.
+fn default_printer_name() -> String {
+    let mut cmd = Command::new("powershell");
+    cmd.args(&[
+        "-NoProfile",
+        "-NonInteractive",
+        "-ExecutionPolicy", "Bypass",
+        "-Command",
+        "(Get-CimInstance -ClassName Win32_Printer -Filter 'Default=True').Name",
+    ]);
+    #[cfg(target_os = "windows")]
+    cmd.creation_flags(0x08000000);
+    cmd.output()
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+        .unwrap_or_default()
 }
 
 #[tauri::command]
@@ -790,6 +787,7 @@ fn main() {
                                 {
                                     let _ = Command::new("taskkill")
                                         .args(&["/PID", &pid.to_string(), "/T", "/F"])
+                                        .creation_flags(0x08000000)
                                         .status();
                                 }
                                 
@@ -840,6 +838,7 @@ fn main() {
                             {
                                 let _ = Command::new("taskkill")
                                     .args(&["/PID", &pid.to_string(), "/T", "/F"])
+                                    .creation_flags(0x08000000)
                                     .status();
                             }
                             
