@@ -47,7 +47,7 @@ import { useToast } from "@/components/ui/use-toast"
 import { useOnlineStatus } from "@/hooks/use-online-status"
 import { useIsMobile } from "@/hooks/use-mobile"
 import { apiClient } from "@/lib/api-client"
-import { shadowBarcode } from "@/lib/store-log"
+import { shadowBarcode, logEvent as logCartEvent, logEventThrottled as logCartEventThrottled } from "@/lib/store-log"
 import { setUpdateBusy } from "@/lib/update-busy"
 import { authManager } from "@/lib/auth"
 
@@ -312,9 +312,13 @@ export default function BillingAndCart({ onRequestTransferVerification, refreshS
     const body = cartsPendingRef.current
     if (body === null) return
     cartsPendingRef.current = null
-    apiClient("/api/local/carts", { method: "PUT", body }).catch((error) => {
-      console.warn("[CARTS] could not save the open tabs:", error)
-    })
+    apiClient("/api/local/carts", { method: "PUT", body })
+      .then((res) => {
+        if (!res.ok) logCartEventThrottled("carts-save", "warn", "carts", `could not save the open bills (HTTP ${res.status})`)
+      })
+      .catch((error) => {
+        logCartEventThrottled("carts-save", "warn", "carts", `could not save the open bills: ${error?.message || error}`)
+      })
   }, [])
 
   useEffect(() => {
@@ -352,6 +356,8 @@ export default function BillingAndCart({ onRequestTransferVerification, refreshS
             setInvoiceEditSession((current) => current ?? saved.invoiceEditSession)
           }
           const withItems = savedTabs.filter((t) => t.cartItems.length > 0).length
+          logCartEvent("info", "carts", `open bills brought back after a restart: tabs=${savedTabs.length} with_items=${withItems}` +
+            `${saved?.invoiceEditSession?.billId ? " (a bill edit)" : ""}${saved?.replacementSession?.entries?.length ? " (an exchange)" : ""}`)
           if (withItems > 0) {
             toast({ title: "Bills restored", description: `${withItems} open bill${withItems > 1 ? "s were" : " was"} brought back.` })
           }
@@ -363,7 +369,7 @@ export default function BillingAndCart({ onRequestTransferVerification, refreshS
         if (attempt < 5) {
           setTimeout(load, 2000)
         } else {
-          console.warn("[CARTS] could not load the saved tabs; saving stays off so nothing is overwritten:", error)
+          logCartEvent("warn", "carts", `could not load the saved open bills, so saving is off this time: ${(error as Error)?.message || error}`)
         }
       }
     }
