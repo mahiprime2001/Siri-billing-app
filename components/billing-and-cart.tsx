@@ -297,6 +297,108 @@ export default function BillingAndCart({ onRequestTransferVerification, refreshS
     replacementTabIdRef.current = replacementTabId
   }, [replacementTabId])
 
+  // ---- Open tabs are kept in this PC's database (Rust, /api/local/carts), so a power cut, crash or closed app does
+  // not lose them. Saved on every change (0.4 s after the last one); loaded once when the screen opens. Saving only
+  // starts after the load, so the empty first screen never overwrites what was saved.
+  const cartsLoadedRef = useRef(false)
+  const cartsSaveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+  const cartsPendingRef = useRef<string | null>(null)
+
+  const flushCartsSave = useCallback(() => {
+    if (cartsSaveTimerRef.current) {
+      clearTimeout(cartsSaveTimerRef.current)
+      cartsSaveTimerRef.current = null
+    }
+    const body = cartsPendingRef.current
+    if (body === null) return
+    cartsPendingRef.current = null
+    apiClient("/api/local/carts", { method: "PUT", body }).catch((error) => {
+      console.warn("[CARTS] could not save the open tabs:", error)
+    })
+  }, [])
+
+  useEffect(() => {
+    let cancelled = false
+    let attempt = 0
+    const load = async () => {
+      try {
+        const res = await apiClient("/api/local/carts", { method: "GET" })
+        if (!res.ok) throw new Error(`HTTP ${res.status}`)
+        const saved = await res.json().catch(() => null)
+        if (cancelled) return
+        const savedTabs: BillingInstance[] = Array.isArray(saved?.tabs)
+          ? saved.tabs
+              .filter((t: any) => t && typeof t.id === "string" && Array.isArray(t.cartItems))
+              .map((t: any) => ({ ...createNewBillingInstance(t.id), ...t, isEditingTotal: false }))
+          : []
+        if (savedTabs.length > 0) {
+          setBillingTabs((current) => {
+            // keep anything opened in the moment before the load finished (e.g. an edit started right away)
+            const ids = new Set(savedTabs.map((t) => t.id))
+            const opened = current.filter((t) => !ids.has(t.id) && t.cartItems.length > 0)
+            return [...savedTabs, ...opened].slice(0, MAX_BILL_TABS)
+          })
+          const active = typeof saved?.activeTab === "string" && savedTabs.some((t) => t.id === saved.activeTab)
+            ? saved.activeTab
+            : savedTabs[0].id
+          setActiveTab((current) => (billingTabsRef.current.some((t) => t.id === current && t.cartItems.length > 0) ? current : active))
+          if (saved?.replacementSession?.entries?.length && typeof saved?.replacementTabId === "string" &&
+              savedTabs.some((t) => t.id === saved.replacementTabId)) {
+            lastReplacementSessionIdRef.current = saved.replacementSession.sessionId || null
+            setReplacementSession((current) => current ?? saved.replacementSession)
+            setReplacementTabId((current) => current ?? saved.replacementTabId)
+          }
+          if (saved?.invoiceEditSession?.billId && savedTabs.some((t) => t.id === saved.invoiceEditSession.tabId)) {
+            setInvoiceEditSession((current) => current ?? saved.invoiceEditSession)
+          }
+          const withItems = savedTabs.filter((t) => t.cartItems.length > 0).length
+          if (withItems > 0) {
+            toast({ title: "Bills restored", description: `${withItems} open bill${withItems > 1 ? "s were" : " was"} brought back.` })
+          }
+        }
+        cartsLoadedRef.current = true
+      } catch (error) {
+        if (cancelled) return
+        attempt += 1
+        if (attempt < 5) {
+          setTimeout(load, 2000)
+        } else {
+          console.warn("[CARTS] could not load the saved tabs; saving stays off so nothing is overwritten:", error)
+        }
+      }
+    }
+    void load()
+    return () => {
+      cancelled = true
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [])
+
+  useEffect(() => {
+    if (!cartsLoadedRef.current) return
+    cartsPendingRef.current = JSON.stringify({
+      version: 1,
+      activeTab,
+      tabs: billingTabs,
+      replacementSession,
+      replacementTabId,
+      invoiceEditSession,
+    })
+    if (cartsSaveTimerRef.current) clearTimeout(cartsSaveTimerRef.current)
+    cartsSaveTimerRef.current = setTimeout(flushCartsSave, 400)
+  }, [billingTabs, activeTab, replacementSession, replacementTabId, invoiceEditSession, flushCartsSave])
+
+  useEffect(() => {
+    const flush = () => flushCartsSave()
+    window.addEventListener("beforeunload", flush)
+    window.addEventListener("pagehide", flush)
+    return () => {
+      window.removeEventListener("beforeunload", flush)
+      window.removeEventListener("pagehide", flush)
+      flush()
+    }
+  }, [flushCartsSave])
+
   const generateCartItemId = useCallback(() => `${Date.now()}-${Math.random().toString(36).slice(2, 9)}`, [])
 
   const focusBarcodeInput = useCallback(() => {

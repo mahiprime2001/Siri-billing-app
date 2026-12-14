@@ -16,7 +16,7 @@ use std::time::SystemTime;
 use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::Value;
 
-const SCHEMA_VERSION: i64 = 7;
+const SCHEMA_VERSION: i64 = 8;
 
 pub struct OfflineDb {
     conn: Mutex<Connection>,
@@ -231,6 +231,17 @@ impl OfflineDb {
                      store_id    TEXT NOT NULL,
                      payload     TEXT NOT NULL,
                      created_at  TEXT NOT NULL
+                 );",
+            )?;
+        }
+        if version < 8 {
+            // The billing screen's open tabs (carts, customer, discount, an exchange or bill edit in progress), so a
+            // power cut, crash or closed app does not lose them. One row for this PC; the screen saves on every change.
+            conn.execute_batch(
+                "CREATE TABLE IF NOT EXISTS billing_carts (
+                     id          INTEGER PRIMARY KEY CHECK (id = 1),
+                     data        TEXT NOT NULL,
+                     updated_at  TEXT NOT NULL
                  );",
             )?;
         }
@@ -486,6 +497,23 @@ impl OfflineDb {
             "INSERT INTO meta (key, value) VALUES (?1, ?2)
              ON CONFLICT(key) DO UPDATE SET value=excluded.value",
             params![key, value],
+        )?;
+        Ok(())
+    }
+
+    /// The billing screen's saved tabs (as the screen sent them), or None when nothing is saved.
+    pub fn get_carts(&self) -> rusqlite::Result<Option<String>> {
+        let conn = self.conn.lock().unwrap();
+        conn.query_row("SELECT data FROM billing_carts WHERE id = 1", [], |r| r.get(0)).optional()
+    }
+
+    /// Keep the billing screen's tabs. Written straight to disk, so they come back after a power cut.
+    pub fn set_carts(&self, data: &str) -> rusqlite::Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO billing_carts (id, data, updated_at) VALUES (1, ?1, datetime('now'))
+             ON CONFLICT(id) DO UPDATE SET data = excluded.data, updated_at = excluded.updated_at",
+            params![data],
         )?;
         Ok(())
     }

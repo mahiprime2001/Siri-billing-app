@@ -565,6 +565,27 @@ pub async fn handle_in(req: Request, db: &'static OfflineDb, online: bool) -> Re
         }
         ("GET", "/api/auth/me") => return json_response(200, json!({"id": s.user_id, "email": s.email, "name": s.name,
                                                                       "role": s.role, "offline": !online})),
+        // the billing screen's open tabs, kept in this PC's database (never sent to siri-api)
+        ("GET", "/api/local/carts") => {
+            return match db.get_carts() {
+                Ok(Some(data)) => json_response(200, serde_json::from_str::<Value>(&data).unwrap_or(Value::Null)),
+                Ok(None) => json_response(200, Value::Null),
+                Err(e) => json_response(500, json!({"message": format!("could not read the saved carts: {e}")})),
+            };
+        }
+        ("PUT", "/api/local/carts") => {
+            let bytes = match axum::body::to_bytes(req.into_body(), 8 << 20).await {
+                Ok(b) => b,
+                Err(_) => return json_response(413, json!({"message": "the carts are too big to save"})),
+            };
+            let Ok(v) = serde_json::from_slice::<Value>(&bytes) else {
+                return json_response(400, json!({"message": "the carts are not valid JSON"}));
+            };
+            return match db.set_carts(&v.to_string()) {
+                Ok(()) => json_response(200, json!({"saved": true})),
+                Err(e) => json_response(500, json!({"message": format!("could not save the carts: {e}")})),
+            };
+        }
         ("GET", "/api/auth/check") => return json_response(200, json!({"authenticated": true, "user_id": s.user_id,
                                                                          "email": s.email, "role": s.role})),
         ("GET", "/api/sync/status") => {
@@ -1062,6 +1083,26 @@ mod tests {
 
     fn db() -> &'static OfflineDb {
         Box::leak(Box::new(OfflineDb::open_in_memory().unwrap()))
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_billing_tabs_are_kept_in_this_pcs_database_and_come_back_offline_too() {
+        let db = db();
+        let t = issue(db, &json!({"id": "u7", "email": "c@x.com", "name": "Asha", "role": "billing_user"}), None).unwrap();
+        assert_eq!(read(handle_in(req("GET", "/api/local/carts", None, Value::Null), db, false).await).await.0, 401, "needs a login");
+        let tabs = json!({"version": 1, "activeTab": "bill-2", "tabs": [{"id": "bill-1", "cartItems": []},
+                          {"id": "bill-2", "cartItems": [{"id": "i1", "productId": "p1", "quantity": 2}], "customerName": "Ravi"}],
+                          "invoiceEditSession": {"billId": "INV-1", "tabId": "bill-2"}});
+        assert_eq!(read(handle_in(req("PUT", "/api/local/carts", Some(&t), tabs.clone()), db, false).await).await.0, 200);
+        let (code, back) = read(handle_in(req("GET", "/api/local/carts", Some(&t), Value::Null), db, false).await).await;
+        assert_eq!((code, back), (200, tabs), "exactly what was saved, with no internet");
+        let empty = json!({"version": 1, "activeTab": "bill-1", "tabs": [{"id": "bill-1", "cartItems": []}]});
+        assert_eq!(read(handle_in(req("PUT", "/api/local/carts", Some(&t), empty.clone()), db, true).await).await.0, 200);
+        assert_eq!(read(handle_in(req("GET", "/api/local/carts", Some(&t), Value::Null), db, true).await).await.1, empty, "the newest save wins");
+        let bad = Request::builder().method("PUT").uri("/api/local/carts").header("authorization", format!("Bearer {t}"))
+            .body(Body::from("not json")).unwrap();
+        assert_eq!(read(handle_in(bad, db, false).await).await.0, 400);
+        assert_eq!(read(handle_in(req("GET", "/api/local/carts", Some(&t), Value::Null), db, true).await).await.1, empty, "a bad save changes nothing");
     }
 
     #[test]
