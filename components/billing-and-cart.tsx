@@ -49,6 +49,7 @@ import { useIsMobile } from "@/hooks/use-mobile"
 import { apiClient } from "@/lib/api-client"
 import { shadowBarcode, logEvent as logCartEvent, logEventThrottled as logCartEventThrottled } from "@/lib/store-log"
 import { setUpdateBusy } from "@/lib/update-busy"
+import { SAVE_OPEN_BILLS_EVENT } from "@/lib/reload-screen"
 import { authManager } from "@/lib/auth"
 
 interface User {
@@ -303,23 +304,41 @@ export default function BillingAndCart({ onRequestTransferVerification, refreshS
   const cartsLoadedRef = useRef(false)
   const cartsSaveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
   const cartsPendingRef = useRef<string | null>(null)
+  const cartsSavingRef = useRef<Promise<void> | null>(null)
 
-  const flushCartsSave = useCallback(() => {
+  // Returns a promise that ends when the save is done (or failed), so "Reload screen" can wait for it.
+  const flushCartsSave = useCallback((): Promise<void> => {
     if (cartsSaveTimerRef.current) {
       clearTimeout(cartsSaveTimerRef.current)
       cartsSaveTimerRef.current = null
     }
     const body = cartsPendingRef.current
-    if (body === null) return
+    if (body === null) return cartsSavingRef.current ?? Promise.resolve()
     cartsPendingRef.current = null
-    apiClient("/api/local/carts", { method: "PUT", body })
+    const saving: Promise<void> = apiClient("/api/local/carts", { method: "PUT", body })
       .then((res) => {
         if (!res.ok) logCartEventThrottled("carts-save", "warn", "carts", `could not save the open bills (HTTP ${res.status})`)
       })
       .catch((error) => {
         logCartEventThrottled("carts-save", "warn", "carts", `could not save the open bills: ${error?.message || error}`)
       })
+      .finally(() => {
+        if (cartsSavingRef.current === saving) cartsSavingRef.current = null
+      })
+    cartsSavingRef.current = saving
+    return saving
   }, [])
+
+  // The billing page's "Reload screen" (and Ctrl+Shift+R) asks for the open bills to be saved first.
+  useEffect(() => {
+    const onSaveNow = (event: Event) => {
+      const done = (event as CustomEvent<{ done?: (p: Promise<void>) => void }>).detail?.done
+      const saving = flushCartsSave()
+      if (done) done(saving)
+    }
+    window.addEventListener(SAVE_OPEN_BILLS_EVENT, onSaveNow)
+    return () => window.removeEventListener(SAVE_OPEN_BILLS_EVENT, onSaveNow)
+  }, [flushCartsSave])
 
   useEffect(() => {
     let cancelled = false

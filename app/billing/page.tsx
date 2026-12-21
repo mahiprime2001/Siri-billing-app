@@ -11,7 +11,7 @@ import {
   DropdownMenuItem,
 } from '@/components/ui/dropdown-menu'
 import {
-  LogOut, Download, Bell, BellRing, Package, UserCircle, Settings, Cloud, CloudOff
+  LogOut, Download, Bell, BellRing, Package, UserCircle, Settings, Cloud, CloudOff, RotateCw
 } from 'lucide-react'
 import {BillingHistory} from '@/components/billing-history'
 import BillingAndCart from '@/components/billing-and-cart'
@@ -32,6 +32,8 @@ import {
 import { Badge } from "@/components/ui/badge"
 import { ScrollArea } from "@/components/ui/scroll-area"
 import TransferVerificationDialog from "@/components/transfer-verification-dialog"
+import { reloadKeyAction, saveOpenBillsThenReload } from '@/lib/reload-screen'
+import { logEvent as logStoreEvent } from '@/lib/store-log'
 
 interface User {
   id: string
@@ -248,6 +250,34 @@ export default function BillingPage() {
     }
   }, [fetchUserData, fetchCurrentStore, fetchNotifications, fetchCloudStatus])
 
+  // Reload: F5 / Ctrl+R are blocked (accidental reloads); "Reload screen" in the profile menu and the hidden
+  // Ctrl+Shift+R save the open bills first, then reload.
+  const handleReloadScreen = useCallback(async (askFirst: boolean) => {
+    if (askFirst) {
+      const ok = await ask('Reload the screen? Your open bills will stay.', {
+        title: 'Reload screen',
+        kind: 'info',
+        okLabel: 'Reload',
+        cancelLabel: 'Cancel',
+      }).catch(() => window.confirm('Reload the screen? Your open bills will stay.'))
+      if (!ok) return
+    }
+    logStoreEvent('info', 'app', askFirst ? 'screen reloaded from the menu' : 'screen reloaded with Ctrl+Shift+R')
+    await saveOpenBillsThenReload()
+  }, [])
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      const action = reloadKeyAction(e)
+      if (!action) return
+      e.preventDefault()
+      e.stopPropagation()
+      if (action === 'reload' && !e.repeat) void handleReloadScreen(false)
+    }
+    window.addEventListener('keydown', onKeyDown, true)
+    return () => window.removeEventListener('keydown', onKeyDown, true)
+  }, [handleReloadScreen])
+
   const handleLogout = () => {
     authManager.clearAuth()
     toast({
@@ -440,6 +470,10 @@ export default function BillingPage() {
                 <DropdownMenuItem onClick={handleCheckForUpdates} disabled={isCheckingUpdate}>
                   <Download className="h-4 w-4 mr-2" />
                   {isCheckingUpdate ? 'Checking...' : 'Check for Updates'}
+                </DropdownMenuItem>
+                <DropdownMenuItem onClick={() => void handleReloadScreen(true)}>
+                  <RotateCw className="h-4 w-4 mr-2" />
+                  Reload screen
                 </DropdownMenuItem>
                 <DropdownMenuItem onClick={handleLogout}>
                   <LogOut className="h-4 w-4 mr-2" />
