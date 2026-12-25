@@ -531,12 +531,11 @@ export default function TransferVerificationDialog({ open, onOpenChange, onVerif
     | { kind: "not_found" }
     | { kind: "error" }
 
+  // orderId "" = ask the server to search every order of this store in one request
   const lookupBarcodeForOrder = async (entered: string, orderId: string): Promise<BarcodeLookup> => {
     try {
-      const queryParts = [
-        `barcode=${encodeURIComponent(entered)}`,
-        `order_id=${encodeURIComponent(orderId)}`,
-      ]
+      const queryParts = [`barcode=${encodeURIComponent(entered)}`]
+      if (orderId) queryParts.push(`order_id=${encodeURIComponent(orderId)}`)
       const barcodeResponse = await apiClient(
         `/api/stores/current/transfer-orders/barcode-status?${queryParts.join("&")}`,
       )
@@ -655,11 +654,18 @@ export default function TransferVerificationDialog({ open, onOpenChange, onVerif
         return
       }
 
-      // "All Orders" mode — look up across all orders in parallel
+      // "All Orders" mode — one request; the server searches every order of this store.
+      // (It used to send one request per order: 30 open orders = 30 requests per scan.)
       const orderIds = sessionScopeOrderIds.length > 0 ? sessionScopeOrderIds : orders.map((o) => o.id).filter(Boolean)
-      const lookups = await Promise.all(
-        orderIds.map(async (orderId) => ({ orderId, lookup: await lookupBarcodeForOrder(entered, orderId) })),
-      )
+      const inScope = new Set(orderIds)
+      const combined = await lookupBarcodeForOrder(entered, "")
+      let lookups: { orderId: string; lookup: BarcodeLookup }[] = [{ orderId: "", lookup: combined }]
+      if (combined.kind === "pending" && !inScope.has(combined.orderId)) {
+        // Rare: the server's match is in an order outside this screen's list — check this list one by one.
+        lookups = await Promise.all(
+          orderIds.map(async (orderId) => ({ orderId, lookup: await lookupBarcodeForOrder(entered, orderId) })),
+        )
+      }
 
       // Prefer a pending match over already_verified / errors. If multiple pending, pick the first.
       const pending = lookups.find((entry) => entry.lookup.kind === "pending")
